@@ -109,7 +109,7 @@ private class FakeXrayRouter : SshConnection {
                 assertFalse(files.getValue("$stage/05_routing.json").contains("proxy-a"))
                 result(if (valid) 0 else 1, if (valid) "Configuration OK" else "Invalid config")
             }
-            cmd.startsWith("grep -q") -> result(if (coreIsXray) 0 else 1)
+            cmd == XkeenService.requireXray -> result(if (coreIsXray) 0 else 1)
             cmd.startsWith("cp '") -> {
                 val source = args.first()
                 val target = args.last()
@@ -121,7 +121,7 @@ private class FakeXrayRouter : SshConnection {
                     result(if (writes == failWrite) -1 else 0)
                 }
             }
-            cmd == "/opt/etc/init.d/S99xkeen restart 2>&1" -> {
+            cmd == XkeenService.restartXray -> {
                 restarts++
                 running = liveFiles()
                 result(if (failFirstRestart && restarts == 1) 1 else 0)

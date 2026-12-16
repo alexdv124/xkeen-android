@@ -16,7 +16,7 @@ class CoreDetectionTest {
     ) : SshConnection {
         override suspend fun exec(cmd: String, timeout: Int): SshResult = SshResult(when {
             cmd.startsWith("xkeen -status") -> status
-            cmd.startsWith("grep -m1 '^name_client='") -> configured
+            cmd == XkeenService.configuredCore -> configured
             cmd.contains("pidof xray") -> xrayProcess
             cmd.contains("pidof mihomo") -> mihomoProcess
             else -> ""

@@ -54,3 +54,11 @@ internal object XrayJson {
         return String(result)
     }
 }
+
+/** A preset can represent one independent field per rule. Never silently widen a conjunction. */
+internal fun JsonObject.hasCombinedConditions(): Boolean {
+    val dimensions = listOf("source", "domain", "ip").count { containsKey(it) }
+    return dimensions > 1 || (dimensions == 1 && keys.any {
+        it !in setOf("type", "ruleTag", "inboundTag", "outboundTag", "balancerTag", "source", "domain", "ip", "comment")
+    })
+}

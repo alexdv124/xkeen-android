@@ -11,6 +11,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import com.xkeen.android.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -49,10 +51,10 @@ fun SettingsScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Настройки", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text(stringResource(R.string.settings), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             Row {
                 IconButton(onClick = { editingProfile = null; showDialog = true }) {
-                    Icon(Icons.Default.Add, "Добавить роутер")
+                    Icon(Icons.Default.Add, stringResource(R.string.add_router))
                 }
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Default.Close, "Закрыть")
@@ -109,7 +111,7 @@ fun SettingsScreen(
                             }
                         }
                         IconButton(onClick = { editingProfile = profile; showDialog = true }) {
-                            Icon(Icons.Default.Edit, "Редактировать", Modifier.size(18.dp))
+                            Icon(Icons.Default.Edit, stringResource(R.string.edit_router), Modifier.size(18.dp))
                         }
                     }
                 }
@@ -270,21 +272,8 @@ fun SettingsScreen(
                         val cmdsFrom = RouterCommands(sshFrom)
                         val cmdsTo = RouterCommands(sshTo)
 
-                        // Read the source first, so an unreachable source changes nothing.
-                        val configs = cmdsFrom.readAllConfigs()
-                        require(configs.values.any { it.isNotBlank() }) { "На роутере ${from.alias} нет конфигов Xray" }
-
-                        // Backup target, write, test; roll back on a failed test.
-                        val backup = cmdsTo.backupConfigs()
-                        cmdsTo.writeAllConfigs(configs)
-                        val test = cmdsTo.testConfig()
-                        message = if (test.ok) {
-                            cmdsTo.restartXkeen()
-                            "Конфиг Xray скопирован: ${from.alias} → ${to.alias}"
-                        } else {
-                            cmdsTo.restoreBackup(backup)
-                            "Конфиг не прошёл проверку на ${to.alias}, восстановлен бекап $backup"
-                        }
+                        val detail = cmdsTo.copyFrom(cmdsFrom)
+                        message = "${from.alias} → ${to.alias}. $detail"
                     } catch (e: Exception) { message = "Ошибка: ${e.message}" }
                     finally {
                         sshFrom.close()
@@ -585,6 +574,7 @@ fun CopyConfigDialog(
         title = { Text("Копировать конфиг") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Будут заменены стандартные файлы Xray 01–08, включая серверы подписки. Ссылка и расписание не переносятся. Настройки Mihomo останутся прежними.")
                 Text("Откуда:", fontWeight = FontWeight.Medium)
                 profiles.forEach { p ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -613,7 +603,7 @@ fun CopyConfigDialog(
                 enabled = from != null && to != null && from!!.id != to!!.id
             ) { Text("Копировать") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } }
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } }
     )
 }
 
@@ -630,37 +620,40 @@ fun RouterProfileDialog(
     var username by remember { mutableStateOf(profile?.username ?: "root") }
     var password by remember { mutableStateOf(profile?.password ?: "") }
     var showPassword by remember { mutableStateOf(false) }
+    val validPort = port.trim().toIntOrNull()?.takeIf { it in 1..65535 }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (profile == null) "Добавить роутер" else "Редактировать") },
+        title = { Text(if (profile == null) stringResource(R.string.add_router) else stringResource(R.string.edit_router)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = alias, onValueChange = { alias = it },
-                    label = { Text("Название") },
+                    label = { Text(stringResource(R.string.router_alias)) },
                     placeholder = { Text("Дом / Дача") },
                     modifier = Modifier.fillMaxWidth(), singleLine = true
                 )
                 OutlinedTextField(
                     value = host, onValueChange = { host = it },
-                    label = { Text("IP адрес") },
+                    label = { Text(stringResource(R.string.router_host)) },
                     placeholder = { Text("192.168.1.1") },
                     modifier = Modifier.fillMaxWidth(), singleLine = true
                 )
                 OutlinedTextField(
                     value = port, onValueChange = { port = it },
-                    label = { Text("SSH порт") },
+                    isError = validPort == null,
+                    supportingText = if (validPort == null) ({ Text("Введите порт от 1 до 65535") }) else null,
+                    label = { Text(stringResource(R.string.router_port)) },
                     modifier = Modifier.fillMaxWidth(), singleLine = true
                 )
                 OutlinedTextField(
                     value = username, onValueChange = { username = it },
-                    label = { Text("Пользователь") },
+                    label = { Text(stringResource(R.string.router_user)) },
                     modifier = Modifier.fillMaxWidth(), singleLine = true
                 )
                 OutlinedTextField(
                     value = password, onValueChange = { password = it },
-                    label = { Text("Пароль") },
+                    label = { Text(stringResource(R.string.router_password)) },
                     modifier = Modifier.fillMaxWidth(), singleLine = true,
                     visualTransformation = if (showPassword) VisualTransformation.None
                     else PasswordVisualTransformation(),
@@ -680,22 +673,22 @@ fun RouterProfileDialog(
                 onClick = {
                     onSave(RouterProfile(
                         id = profile?.id ?: 0,
-                        alias = alias.ifEmpty { host },
-                        host = host, username = username, password = password,
-                        port = port.toIntOrNull() ?: 22
+                        alias = alias.trim().ifEmpty { host.trim() },
+                        host = host.trim(), username = username.trim(), password = password,
+                        port = validPort ?: return@Button
                     ))
                 },
-                enabled = host.isNotEmpty() && password.isNotEmpty()
-            ) { Text("Сохранить") }
+                enabled = host.isNotBlank() && username.isNotBlank() && password.isNotEmpty() && validPort != null
+            ) { Text(stringResource(R.string.save)) }
         },
         dismissButton = {
             Row {
                 if (profile != null) {
                     TextButton(onClick = onDelete) {
-                        Text("Удалить", color = MaterialTheme.colorScheme.error)
+                        Text(stringResource(R.string.delete_router), color = MaterialTheme.colorScheme.error)
                     }
                 }
-                TextButton(onClick = onDismiss) { Text("Отмена") }
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
             }
         }
     )

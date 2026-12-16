@@ -128,19 +128,17 @@ state_set() {
 }
 
 lock() {
-    if ! mkdir "$LOCK" 2>/dev/null; then
-        old="$(cat "$LOCK/pid" 2>/dev/null)"
-        if [ -n "$old" ] && { [ "$old" = "$$" ] || [ "$old" = "$PPID" ]; }; then
-            : # reserved for this run by the app (it starts us in background)
-        elif [ -z "$old" ] || ! kill -0 "$old" 2>/dev/null; then
-            # stale lock left by a killed run
-            rm -rf "$LOCK"; mkdir "$LOCK" 2>/dev/null || exit 0
-        else
-            echo "busy"; exit 0
-        fi
+    # Use the same atomic reservation protocol in cron and in the app launcher.
+    . "$XK_DIR/xk-config-lock.sh" || exit 1
+    config_lock="$XK_CONFIG_LOCK"
+    XK_CONFIG_LOCK="$LOCK"
+    if [ "$(cat "$LOCK/pid" 2>/dev/null)" != "$$" ] && ! xk_config_lock; then
+        [ "$1" != daily ] || touch "$XK_DIR/daily.pending" || exit 1
+        echo "busy"; exit 0
     fi
-    echo $$ > "$LOCK/pid"
-    trap 'rm -rf "$LOCK"' EXIT INT TERM
+    trap 'XK_CONFIG_LOCK="$LOCK"; xk_config_unlock' EXIT
+    trap 'exit 1' HUP INT TERM
+    XK_CONFIG_LOCK="$config_lock"
 }
 
 json_name() { jq -cn --arg n "$1" '{name:$n}'; }
@@ -180,6 +178,9 @@ set_group_filter() ( # subshell: config lock traps must not replace the benchmar
     grp="$1"; want="$2"
     . "$XK_DIR/xk-config-lock.sh" || exit 1
     xk_config_lock || { log "config is busy, retry on the next check"; return 1; }
+    if [ -n "$SOURCE_FILE" ] && [ "$SOURCE_FILE" != "$(provider_file)" ]; then
+        log "subscription replaced, discarding stale results"; return 1
+    fi
     if ! has_group "$grp"; then
         log "group $grp is not in the config (re-save the subscription settings in the app)"
         return 0
@@ -382,20 +383,67 @@ best_alive() {
           | select(.alive == true)] | length' 2>/dev/null || echo 0
 }
 
-refresh_provider() {
-    code="$(api_code PUT "/providers/proxies/$PROVIDER" "" 60)"
+# A controller 503 can wrap a different HTTP status, or even a TLS/DNS error.
+# Only expose known categories. The original message can contain the full subscription URL.
+refresh_once() {
+    set -- -qs --noproxy '*' -m 60 -X PUT -w '\n%{http_code}'
+    [ -z "$SECRET" ] || set -- "$@" -H "Authorization: Bearer $SECRET"
+    response="$(curl "$@" "http://$CTRL/providers/proxies/$PROVIDER" 2>/dev/null)" || response=000
+    code="$(printf '%s\n' "$response" | tail -n 1)"
     case "$code" in
-        2*) log "subscription refreshed" ;;
-        *)  log "subscription refresh failed (HTTP $code), using the cached copy" ;;
+        2[0-9][0-9]) unset response; return 0 ;;
+        [0-9][0-9][0-9]) ;;
+        *) code=000 ;;
     esac
+    msg="$(printf '%s\n' "$response" | sed '$d' | jq -r '.message // empty' 2>/dev/null)"
+    unset response
+    status=$code
+    reason="ошибка API Mihomo"
+    case "$msg" in
+        [45][0-9][0-9]' '*) status="${msg%% *}"; reason="сервер подписки вернул HTTP $status" ;;
+        *'TLS handshake timeout'*) reason="таймаут TLS" ;;
+        *'no such host'*|*'dial tcp: lookup '*) reason="ошибка DNS" ;;
+        *x509:*|*'certificate verify failed'*) reason="ошибка сертификата TLS"; status=permanent ;;
+        *timeout*|*'deadline exceeded'*) reason="таймаут соединения" ;;
+        *'connection refused'*) reason="отказ в соединении" ;;
+        *EOF*|*'closed pipe'*|*'connection reset'*) reason="соединение прервано" ;;
+        *'no proxies'*|*'parse proxy'*|*'unmarshal errors'*) reason="некорректные данные подписки"; status=permanent ;;
+    esac
+    unset msg
+    [ "$code" != 000 ] || reason="нет ответа API Mihomo"
+    return 1
+}
+
+refresh_provider() {
+    for pause in 0 30 60 120; do
+        if [ "$pause" -gt 0 ]; then
+            log "retrying subscription in $pause seconds"
+            sleep "$pause" || return 1
+        fi
+        if [ "$SOURCE_FILE" != "$(provider_file)" ] || ! has_provider; then
+            log "subscription changed, stopping refresh"
+            return 1
+        fi
+        if refresh_once; then
+            [ "$SOURCE_FILE" = "$(provider_file)" ] && has_provider || return 1
+            log "subscription refreshed"
+            return 0
+        fi
+        log "subscription refresh failed (HTTP $code), $reason"
+        case "$status" in 000|408|429|5??) ;; *) break ;; esac
+    done
+    state_set refresh_error "Не удалось обновить подписку (API HTTP $code): $reason. Используется кэш"
+    return 1
 }
 
 cmd_daily() {
     has_provider || { log "subscription is not in the Mihomo config, skipping"; exit 0; }
-    lock
+    lock daily
     mihomo_up || die "mihomo is not running"
-    refresh_provider
+    rm -f "$XK_DIR/daily.pending"
+    refresh_provider || return 1
     state_set last_update "$(date +%s)"
+    state_set refresh_error ""
     bench
 }
 
@@ -441,7 +489,7 @@ cmd_status() {
         --argjson running "$running" \
         --arg last_update "$(state_get last_update)" \
         --arg last_bench "$(state_get last_bench)" \
-        --arg last_error "$(state_get last_error)" \
+        --arg last_error "$(state_get refresh_error; state_get last_error)" \
         --arg log "$(tail -n 15 "$LOG" 2>/dev/null)" \
         --slurpfile result "$( [ -s "$RESULT" ] && echo "$RESULT" || echo /dev/null )" \
         --slurpfile geo "$( [ -s "$GEO_RESULT" ] && echo "$GEO_RESULT" || echo /dev/null )" \
@@ -450,9 +498,18 @@ cmd_status() {
 }
 
 mkdir -p "$XK_DIR"
+# Results, timestamps and filters belong to the actual provider, not to the router.
+SOURCE_FILE="$(provider_file)"
+case "${SOURCE_FILE##*/}" in
+    xk-sub-*.yaml)
+        key="$(printf '%s' "$SOURCE_FILE" | sha256sum | cut -c1-24)"
+        [ -n "$key" ] || die "cannot identify provider"
+        STATE="$XK_DIR/state-$key"; RESULT="$XK_DIR/bench-$key.json"
+        GEO_RESULT="$XK_DIR/geo-$key.json"; LOG="$XK_DIR/subscription-$key.log" ;;
+esac
 case "$1" in
     daily) cmd_daily ;;
-    check) cmd_check ;;
+    check) if [ -f "$XK_DIR/daily.pending" ]; then cmd_daily; else cmd_check; fi ;;
     bench) lock; bench ;;
     geo) has_provider || exit 0; lock; geo ;;
     status) cmd_status ;;

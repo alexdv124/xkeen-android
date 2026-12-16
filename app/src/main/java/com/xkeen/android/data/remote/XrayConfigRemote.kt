@@ -16,10 +16,23 @@ class XrayConfigRemote(private val ssh: SshConnection) {
 
     private val snapshots = mutableMapOf<String, String>()
 
-    suspend fun hasSubscriptionConfig(): Boolean = ssh.exec("test -s ${XraySubscriptionRemote.CONFIG} && echo XK_SUB").stdout.trim() == "XK_SUB"
+    suspend fun hasSubscriptionConfig(): Boolean {
+        if (ssh is XrayDraft) {
+            return try {
+                ssh.readFile(XraySubscriptionRemote.CONFIG).isNotEmpty()
+            } catch (e: RemoteFileReadException) {
+                if (e.reason != RemoteFileReadFailure.MISSING) throw e
+                false
+            }
+        }
+        val result = ssh.exec("test -s ${XraySubscriptionRemote.CONFIG} && echo XK_SUB")
+        check(result.exitCode in 0..1) { "Не удалось проверить наличие серверов подписки" }
+        return result.stdout.trim() == "XK_SUB"
+    }
 
     private suspend fun writeConfig(path: String, content: String) {
-        XraySubscriptionRemote(ssh).writeConfig(path, content, snapshots[path])
+        if (ssh is XrayDraft) ssh.writeFileB64(path, content)
+        else XraySubscriptionRemote(ssh).writeConfig(path, content, snapshots[path])
         snapshots[path] = content
     }
 
@@ -77,6 +90,25 @@ class XrayConfigRemote(private val ssh: SshConnection) {
         }
     }
 
+    internal suspend fun importServers(
+        batch: List<Pair<JsonObject, JsonObject?>>, failover: Boolean
+    ): Pair<Boolean, String> {
+        check(ssh is XrayDraft) { "Для импорта требуется временная копия" }
+        require(batch.isNotEmpty())
+        val tags = batch.map { it.first.getValue("tag").jsonPrimitive.content }
+        require(tags.distinct().size == tags.size) { "В списке повторяются имена серверов" }
+        val existing = getProxyList().map { it.tag }.toSet()
+        require(tags.none { it in existing }) { "Сервер с таким именем уже существует" }
+        for ((node, fragment) in batch) addOutbound(node, fragment).requireSuccess()
+        val state = detectConfigState()
+        if (state.hasBalancer) {
+            for (tag in tags) addToBalancer(tag).requireSuccess()
+        } else if (failover) {
+            enableFailover(state.proxyTags).requireSuccess()
+        }
+        return true to "Добавлено серверов: ${tags.size}"
+    }
+
     suspend fun addOutbound(outbound: JsonObject, fragmentSettings: JsonObject? = null): Pair<Boolean, String> {
         val config = readConfig(Paths.OUTBOUNDS).toMutableMap()
         val outbounds = config["outbounds"]?.jsonArray?.toMutableList()
@@ -113,7 +145,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
         outbounds.add(insertIdx, outbound)
 
         config["outbounds"] = JsonArray(outbounds)
-        val content = Json { prettyPrint = true }.encodeToString(
+        val content = json.encodeToString(
             JsonObject.serializer(), JsonObject(config)
         )
         writeConfig(Paths.OUTBOUNDS, content)
@@ -132,7 +164,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
         if (outbounds.size == originalSize) return Pair(false, "Tag $tag not found")
 
         config["outbounds"] = JsonArray(outbounds)
-        val content = Json { prettyPrint = true }.encodeToString(
+        val content = json.encodeToString(
             JsonObject.serializer(), JsonObject(config)
         )
         writeConfig(Paths.OUTBOUNDS, content)
@@ -183,7 +215,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
         routing["rules"] = JsonArray(rules)
         config["routing"] = JsonObject(routing)
 
-        val content = Json { prettyPrint = true }.encodeToString(
+        val content = json.encodeToString(
             JsonObject.serializer(), JsonObject(config)
         )
         writeConfig(Paths.ROUTING, content)
@@ -253,7 +285,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
                 }
             }
         }
-        val obsContent = Json { prettyPrint = true }.encodeToString(
+        val obsContent = json.encodeToString(
             JsonObject.serializer(), observatory
         )
         writeConfig(Paths.OBSERVATORY, obsContent)
@@ -296,7 +328,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
             // Only update if it currently points to a single proxy
             if (lastRule.containsKey("outboundTag")) {
                 val currentTag = lastRule["outboundTag"]?.jsonPrimitive?.content ?: ""
-                if (currentTag.startsWith("proxy-") || currentTag == "direct") {
+                if (currentTag.startsWith("proxy-")) {
                     lastRule.remove("outboundTag")
                     lastRule["balancerTag"] = JsonPrimitive("proxy-balancer")
                 }
@@ -307,7 +339,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
 
         config["routing"] = JsonObject(routing)
 
-        val content = Json { prettyPrint = true }.encodeToString(
+        val content = json.encodeToString(
             JsonObject.serializer(), JsonObject(config)
         )
         writeConfig(Paths.ROUTING, content)
@@ -350,7 +382,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
         routing["balancers"] = JsonArray(balancers)
         config["routing"] = JsonObject(routing)
 
-        val content = Json { prettyPrint = true }.encodeToString(
+        val content = json.encodeToString(
             JsonObject.serializer(), JsonObject(config)
         )
         writeConfig(Paths.ROUTING, content)
@@ -445,7 +477,9 @@ class XrayConfigRemote(private val ssh: SshConnection) {
     suspend fun getRoutingConfig(): RoutingConfig {
         val config = readConfig(Paths.ROUTING)
         val routing = config["routing"]?.jsonObject ?: return RoutingConfig()
-        val rules = routing["rules"]?.jsonArray ?: return RoutingConfig()
+        val active = routing["rules"]?.jsonArray ?: return RoutingConfig()
+        val suspended = config["xkeenSuspendedRules"] as? JsonArray ?: JsonArray(emptyList())
+        val rules = suspended + active
 
         // Detect preset
         val hasRuDomainRule = rules.any { rule ->
@@ -459,7 +493,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
                 rule.jsonObject["outboundTag"]?.jsonPrimitive?.content == "direct"
         }
 
-        val lastRule = rules.lastOrNull()?.jsonObject
+        val lastRule = active.lastOrNull()?.jsonObject
         val lastTarget = lastRule?.get("outboundTag")?.jsonPrimitive?.content
             ?: lastRule?.get("balancerTag")?.jsonPrimitive?.content ?: ""
         val allDirect = lastTarget == "direct" && !lastTarget.startsWith("proxy-")
@@ -475,6 +509,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
         val customRoutes = mutableListOf<CustomRoute>()
         for (rule in rules) {
             val obj = rule.jsonObject
+            if (obj.hasCombinedConditions()) continue
             if (obj["balancerTag"]?.jsonPrimitive?.content == XraySubscriptionRemote.GEO_BALANCER) continue
             val target = obj["outboundTag"]?.jsonPrimitive?.content
                 ?: if (obj.containsKey("balancerTag")) "proxy" else continue
@@ -507,7 +542,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
                 if (!dom.startsWith("ext:") && !dom.startsWith("geosite") &&
                     dom != "domain:ru" && dom != "domain:su" && dom != "domain:рф" &&
                     dom !in YOUTUBE_DOMAINS && dom !in AQARA_DOMAINS && dom !in ZONA_DOMAINS) {
-                    val cleanDomain = dom.removePrefix("domain:").removePrefix("full:")
+                    val cleanDomain = dom.removePrefix("domain:")
                     customRoutes.add(CustomRoute(cleanDomain, routeTarget, "", routeType = "domain"))
                 }
             }
@@ -712,7 +747,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
                 allOutbounds.forEach { add(it) }
             }
         }
-        val outContent = Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), outboundsObj)
+        val outContent = json.encodeToString(JsonObject.serializer(), outboundsObj)
         writeConfig(Paths.OUTBOUNDS, outContent)
 
         // 4. Write 05_routing.json (standard preset)
@@ -790,7 +825,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
                 }
             }
         }
-        val routContent = Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), routingObj)
+        val routContent = json.encodeToString(JsonObject.serializer(), routingObj)
         writeConfig(Paths.ROUTING, routContent)
 
         // 5. Write 07_observatory.json (if 2+ servers)
@@ -834,6 +869,9 @@ class XrayConfigRemote(private val ssh: SshConnection) {
         val routing = config["routing"]?.jsonObject?.toMutableMap()
             ?: return Pair(false, "No routing section")
 
+        require(routing["rules"]?.jsonArray.orEmpty().none { it.jsonObject.hasCombinedConditions() }) {
+            "Есть составные правила Xray. Пресет не применён, чтобы сохранить их условия."
+        }
         val inboundTags = buildJsonArray {
             add(JsonPrimitive("redirect"))
             add(JsonPrimitive("tproxy"))
@@ -919,7 +957,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
                 put("type", "field")
                 put("inboundTag", inboundTags)
                 putJsonArray("domain") {
-                    proxyCustomDomains.forEach { add(JsonPrimitive("domain:${it.value}")) }
+                    proxyCustomDomains.forEach { add(JsonPrimitive(if (it.value.startsWith("full:") || it.value.startsWith("regexp:")) it.value else "domain:${it.value}")) }
                 }
                 if (hasBalancerForCustom) put("balancerTag", "proxy-balancer")
                 else {
@@ -1047,7 +1085,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
                 put("inboundTag", inboundTags)
                 put("outboundTag", "direct")
                 putJsonArray("domain") {
-                    directCustomDomains.forEach { add(JsonPrimitive("domain:${it.value}")) }
+                    directCustomDomains.forEach { add(JsonPrimitive(if (it.value.startsWith("full:") || it.value.startsWith("regexp:")) it.value else "domain:${it.value}")) }
                 }
             })
         }
@@ -1110,13 +1148,21 @@ class XrayConfigRemote(private val ssh: SshConnection) {
                 }
             }
         }
+        // Keep exception preferences outside the active rule list while VPN is off.
+        config.remove("xkeenSuspendedRules")
+        if (preset == RoutingPreset.ALL_DIRECT) {
+            val suspended = rules.filter { it.containsKey("balancerTag") ||
+                it["outboundTag"]?.jsonPrimitive?.content !in setOf("direct", "block") }
+            if (suspended.isNotEmpty()) config["xkeenSuspendedRules"] = JsonArray(suspended)
+            rules.removeAll(suspended.toSet())
+        }
         rules.add(catchAll)
 
         routing["rules"] = JsonArray(if (hasSubscriptionConfig() && preset != RoutingPreset.ALL_DIRECT)
             XraySubscriptionRouting.withGeo(rules) else rules)
         config["routing"] = JsonObject(routing)
 
-        val content = Json { prettyPrint = true }.encodeToString(
+        val content = json.encodeToString(
             JsonObject.serializer(), JsonObject(config)
         )
         writeConfig(Paths.ROUTING, content)

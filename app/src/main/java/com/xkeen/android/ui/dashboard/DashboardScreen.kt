@@ -432,16 +432,10 @@ fun DashboardScreen(sshClient: SshClient?) {
                         setupLoading = true; setupMessage = null
                         scope.launch {
                             try {
-                                val config = XrayConfigRemote(sshClient)
-                                val cmds = RouterCommands(sshClient)
-                                val (ok, msg) = config.initialSetup(links)
-                                if (!ok) { setupMessage = "Ошибка: $msg"; return@launch }
-                                val test = cmds.testConfig()
-                                if (!test.ok) {
-                                    setupMessage = "Ошибка теста: ${test.output.lines().lastOrNull { it.isNotBlank() }}"
-                                    return@launch
+                                val (ok, msg) = com.xkeen.android.data.remote.XrayChanges(sshClient).edit {
+                                    initialSetup(links)
                                 }
-                                cmds.restartXkeen()
+                                if (!ok) { setupMessage = "Ошибка: $msg"; return@launch }
                                 setupMessage = "Готово! $msg"
                                 showSetupWizard = false
                                 refresh()

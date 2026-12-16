@@ -11,7 +11,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.NonCancellable
 import java.util.Base64
+import java.util.UUID
+import java.security.MessageDigest
 
 class SshClient(private val profile: RouterProfile) : SshConnection {
     @Volatile private var session: Session? = null
@@ -90,27 +93,7 @@ class SshClient(private val profile: RouterProfile) : SshConnection {
     }
 
     override suspend fun writeFileB64(path: String, content: String): Unit = writeMutex.withLock {
-        val b64 = Base64.getEncoder().encodeToString(content.toByteArray(Charsets.UTF_8))
-        val chunkSize = 4000
-        val chunks = b64.chunked(chunkSize)
-        val tmpB64 = "/tmp/_panel_${System.nanoTime()}.b64"
-        val tmpOut = "$path.tmp"
-
-        try {
-            // An empty file is a valid write (chunks is empty then).
-            exec(": > $tmpB64")
-            for (chunk in chunks) {
-                exec("printf '%s' '$chunk' >> $tmpB64")
-            }
-            // Atomic write: decode to .tmp, only mv on success
-            val result = exec("base64 -d $tmpB64 > ${shellQuote(tmpOut)} && mv ${shellQuote(tmpOut)} ${shellQuote(path)} && echo OK")
-            if (!result.stdout.contains("OK")) {
-                exec("rm -f ${shellQuote(tmpOut)}")
-                throw IllegalStateException("writeFileB64 failed: ${result.stderr.take(200)}")
-            }
-        } finally {
-            exec("rm -f $tmpB64")
-        }
+        uploadVerified(path, content) { command -> exec(command) }
     }
 
     /** Disconnects for good: later calls fail instead of silently reconnecting. */
@@ -128,3 +111,30 @@ data class SshResult(
     val stderr: String,
     val exitCode: Int = -1
 )
+
+internal fun sha256Hex(value: String): String =
+    MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+
+/** Verify the complete payload before replacing the destination, even after a silent short write. */
+internal suspend fun uploadVerified(path: String, content: String, run: suspend (String) -> SshResult) {
+    fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
+    val id = UUID.randomUUID()
+    val encoded = "/tmp/_panel_$id.b64"
+    val staged = quote("$path.$id.tmp")
+    val bytes = content.toByteArray()
+    suspend fun checked(command: String) {
+        check(run(command).exitCode == 0) { "Передача файла прервана или не совпала контрольная сумма" }
+    }
+    try {
+        checked("umask 077; : > $encoded")
+        for (chunk in Base64.getEncoder().encodeToString(bytes).chunked(4000)) {
+            checked("printf '%s' '$chunk' >> $encoded")
+        }
+        checked("umask 077; base64 -d < $encoded > $staged && " +
+            "[ \"\$(wc -c < $staged)\" -eq ${bytes.size} ] && " +
+            "[ \"\$(sha256sum $staged | cut -d' ' -f1)\" = '${sha256Hex(content)}' ] && " +
+            "mv $staged ${quote(path)}")
+    } finally {
+        withContext(NonCancellable) { runCatching { run("rm -f $encoded $staged") } }
+    }
+}

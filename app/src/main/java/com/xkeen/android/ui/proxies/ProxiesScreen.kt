@@ -25,6 +25,8 @@ import com.xkeen.android.data.remote.VlessParser
 import com.xkeen.android.data.remote.XrayServerRemote
 import com.xkeen.android.data.remote.XraySubscriptionRemote
 import com.xkeen.android.data.remote.XrayConfigRemote
+import com.xkeen.android.data.remote.XrayChanges
+import com.xkeen.android.data.remote.requireSuccess
 import com.xkeen.android.data.ssh.SshClient
 import com.xkeen.android.domain.model.ConfigState
 import com.xkeen.android.domain.model.ProxyCore
@@ -43,7 +45,7 @@ fun ProxiesScreen(sshClient: SshClient?) {
     var actionMessage by remember { mutableStateOf<String?>(null) }
     var configState by remember { mutableStateOf(ConfigState.Empty) }
     var showFailoverDialog by remember { mutableStateOf(false) }
-    var pendingNewTags by remember { mutableStateOf<List<String>>(emptyList()) }
+    var pendingBatch by remember(sshClient) { mutableStateOf<List<Pair<JsonObject, JsonObject?>>>(emptyList()) }
     var mihomoGroups by remember { mutableStateOf<List<String>>(emptyList()) }
     var activeCore by remember { mutableStateOf(ProxyCore.UNKNOWN) }
     var mihomoSelectable by remember { mutableStateOf(false) }
@@ -416,7 +418,7 @@ fun ProxiesScreen(sshClient: SshClient?) {
     }
 
     if (pendingDeletion.isNotEmpty()) {
-        val keepsServer = (deletableNames - pendingDeletion).isNotEmpty() || subStatus?.enabled == true
+        val keepsServer = (deletableNames - pendingDeletion).isNotEmpty() || (activeCore == ProxyCore.MIHOMO && subStatus?.enabled == true)
         AlertDialog(
             onDismissRequest = { pendingDeletion = emptySet() },
             title = { Text(if (pendingDeletion.size == 1) "Удалить сервер?" else "Удалить ${pendingDeletion.size} серверов?") },
@@ -435,65 +437,35 @@ fun ProxiesScreen(sshClient: SshClient?) {
         )
     }
 
-    // Failover setup dialog
-    if (showFailoverDialog && sshClient != null) {
+    fun deployBatch(batch: List<Pair<JsonObject, JsonObject?>>, failover: Boolean) {
+        val client = sshClient ?: return
+        showFailoverDialog = false
+        pendingBatch = emptyList()
+        loading = true
+        scope.launch {
+            try {
+                XrayChanges(client).edit { importServers(batch, failover) }.requireSuccess()
+                actionMessage = "Добавлено серверов: ${batch.size}"
+                refresh()
+            } catch (e: Exception) { actionMessage = e.message }
+            finally { loading = false }
+        }
+    }
+
+    if (showFailoverDialog && pendingBatch.isNotEmpty() && sshClient != null) {
         AlertDialog(
-            onDismissRequest = { showFailoverDialog = false },
+            onDismissRequest = { showFailoverDialog = false; pendingBatch = emptyList() },
             icon = { Icon(Icons.Default.SwapHoriz, null) },
             title = { Text("Включить автопереключение?") },
             text = {
-                Text("У вас теперь ${configState.proxyCount + pendingNewTags.size} сервер(а). " +
-                    "Включить автоматическое переключение? Если текущий сервер упадёт, " +
-                    "трафик автоматически пойдёт через другой. " +
-                    "Будет использована стратегия leastping — выбирается сервер с минимальной задержкой.")
+                Text("После добавления будет серверов: ${configState.proxyCount + pendingBatch.size}. " +
+                    "Включить автоматический выбор по минимальной задержке?")
             },
             confirmButton = {
-                Button(onClick = {
-                    showFailoverDialog = false
-                    scope.launch {
-                        loading = true
-                        try {
-                            val config = XrayConfigRemote(sshClient)
-                            val cmds = RouterCommands(sshClient)
-                            val state = config.detectConfigState()
-                            val allTags = state.proxyTags
-                            val (ok, msg) = config.enableFailover(allTags)
-                            if (!ok) { actionMessage = msg; return@launch }
-                            val test = cmds.testConfig()
-                            if (!test.ok) {
-                                actionMessage = "Config test failed: ${test.output.takeLast(200)}"
-                                return@launch
-                            }
-                            cmds.restartXkeen()
-                            actionMessage = "Failover включён! Балансировка между ${allTags.size} серверами"
-                            refresh()
-                        } catch (e: Exception) { actionMessage = e.message }
-                        finally { loading = false }
-                    }
-                }) { Text("Включить") }
+                Button(onClick = { deployBatch(pendingBatch, true) }) { Text("Включить") }
             },
             dismissButton = {
-                TextButton(onClick = {
-                    showFailoverDialog = false
-                    // Just test and restart without failover
-                    scope.launch {
-                        loading = true
-                        try {
-                            val cmds = RouterCommands(sshClient)
-                            val test = cmds.testConfig()
-                            if (!test.ok) {
-                                val config = XrayConfigRemote(sshClient)
-                                pendingNewTags.forEach { config.removeOutbound(it) }
-                                actionMessage = "Config test failed"
-                            } else {
-                                cmds.restartXkeen()
-                                actionMessage = "Добавлено серверов: ${pendingNewTags.size} (без failover)"
-                            }
-                            refresh()
-                        } catch (e: Exception) { actionMessage = e.message }
-                        finally { loading = false }
-                    }
-                }) { Text("Нет, просто добавить") }
+                TextButton(onClick = { deployBatch(pendingBatch, false) }) { Text("Нет, просто добавить") }
             }
         )
     }
@@ -514,48 +486,24 @@ fun ProxiesScreen(sshClient: SshClient?) {
                             if (ok) refresh()
                             return@launch
                         }
-                        val config = XrayConfigRemote(sshClient)
-                        val cmds = RouterCommands(sshClient)
                         val parser = VlessParser()
-                        // Parse the whole batch before writing, then write sequentially.
-                        val parsedLinks = vlessLinks.map { parser.parse(it) }
-                        val newTags = mutableListOf<String>()
-                        for (parsed in parsedLinks) {
-                            val outbound = mapToJsonObject(parsed.outbound).let { obj ->
-                                if (customTag.isNotBlank() && parsedLinks.size == 1) {
-                                    // Servers are recognised by the proxy- prefix everywhere (lists,
-                                    // balancer, routing presets, Mihomo conversion).
-                                    val tag = customTag.trim().let { if (it.startsWith("proxy-")) it else "proxy-$it" }
-                                    JsonObject(obj.toMutableMap().apply { put("tag", JsonPrimitive(tag)) })
-                                } else obj
-                            }
-                            val newTag = outbound["tag"]?.jsonPrimitive?.content
-                                ?: error("No tag in outbound")
-                            actionMessage = "Добавляю $newTag..."
-                            val (ok, msg) = config.addOutbound(outbound, parsed.fragmentSettings?.let { mapToJsonObject(it) })
-                            if (!ok) { actionMessage = msg; return@launch }
-                            newTags += newTag
+                        val batch = vlessLinks.map { link ->
+                            val parsed = parser.parse(link)
+                            val obj = mapToJsonObject(parsed.outbound)
+                            val outbound = if (customTag.isNotBlank() && vlessLinks.size == 1) {
+                                val tag = customTag.trim().let { if (it.startsWith("proxy-")) it else "proxy-$it" }
+                                JsonObject(obj + ("tag" to JsonPrimitive(tag)))
+                            } else obj
+                            outbound to parsed.fragmentSettings?.let { mapToJsonObject(it) }
                         }
-                        val state = config.detectConfigState()
-                        if (state.proxyCount >= 2 && !state.hasBalancer) {
-                            pendingNewTags = newTags
+                        if (configState.proxyCount + batch.size >= 2 && !configState.hasBalancer) {
+                            pendingBatch = batch
                             showFailoverDialog = true
-                            return@launch
+                        } else {
+                            XrayChanges(sshClient).edit { importServers(batch, false) }.requireSuccess()
+                            actionMessage = "Добавлено серверов: ${batch.size}"
+                            refresh()
                         }
-                        if (state.hasBalancer) {
-                            newTags.forEach { config.addToBalancer(it) }
-                        }
-                        actionMessage = "Тестирую конфиг..."
-                        val test = cmds.testConfig()
-                        if (!test.ok) {
-                            newTags.forEach { config.removeOutbound(it) }
-                            actionMessage = "Config test failed: ${test.output.takeLast(200)}"
-                            return@launch
-                        }
-                        val (ok, msg) = cmds.restartXkeen()
-                        actionMessage = if (ok) "Добавлено серверов: ${newTags.size}" else msg
-                        kotlinx.coroutines.delay(3000)
-                        refresh()
                     } catch (e: Exception) { actionMessage = e.message }
                     finally { loading = false }
                 }

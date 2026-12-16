@@ -169,7 +169,7 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
             installCron(settings)
             val started = startInBackground("daily", delaySeconds = 3)
             true to "${msg.trimEnd('.')}. " + (if (started) "Роутер загружает подписку и замеряет скорость серверов, это займёт несколько минут. "
-                else "Замер начнётся после текущего. ") + "Обновление каждый день в ${settings.dailyTime}."
+                else "Замер поставлен в очередь на следующую плановую проверку. ") + "Обновление каждый день в ${settings.dailyTime}."
         } catch (e: Exception) {
             false to (e.message ?: "Не удалось подключить подписку")
         }
@@ -190,10 +190,11 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
             val editor = MihomoConfigEditor()
             val url = editor.subscriptionUrl(raw)
             var extra = ""
-            if (url != null && !editor.hasGroup(raw, SubscriptionNames.GEO)) {
-                val (ok, msg) = MihomoConfigRemote(ssh).enableSubscription(url)
+            val addGeo = url != null && !editor.hasGroup(raw, SubscriptionNames.GEO)
+            if (url != null && (addGeo || editor.directSubscription(raw) != raw)) {
+                val (ok, msg) = MihomoConfigRemote(ssh).upgradeSubscription(url)
                 if (!ok) return@withContext false to msg
-                extra = if (startInBackground("geo", delaySeconds = 2))
+                extra = if (addGeo && startInBackground("geo", delaySeconds = 2))
                     " Включён обход геоблока для ${SubscriptionNames.GEO_SERVICES.joinToString()}: роутер подбирает для них серверы."
                 else ""
             }
@@ -204,6 +205,7 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
     }
 
     suspend fun disable(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (isXray) return@withContext XraySubscriptionRemote(ssh).start("disable")
         val (ok, msg) = MihomoConfigRemote(ssh).disableSubscription()
         if (!ok) return@withContext false to msg
         try {
@@ -225,7 +227,9 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
 
     private suspend fun start(mode: String, message: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         if (isXray) return@withContext XraySubscriptionRemote(ssh).start(mode)
-        if (startInBackground(mode, 0)) true to message else false to "Замер уже выполняется"
+        if (startInBackground(mode, 0)) true to message
+        else if (mode == "daily") true to "Роутер занят. Обновление поставлено в очередь на следующую проверку"
+        else false to "Замер уже выполняется"
     }
 
     /**
@@ -234,14 +238,20 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
      * Returns false when another run holds the lock.
      */
     private suspend fun startInBackground(mode: String, delaySeconds: Int): Boolean {
+        val busy = if (mode == "daily") "touch ${SubscriptionNames.DIR}/daily.pending && echo QUEUED" else "echo BUSY"
+        val helpers = requireNotNull(javaClass.getResourceAsStream("/xk-config-lock.sh"))
+            .bufferedReader().use { it.readText() }
         val out = ssh.exec(
-            "L=$LOCK; " +
-                "if [ -d \$L ] && kill -0 \"\$(cat \$L/pid 2>/dev/null)\" 2>/dev/null; then echo BUSY; else " +
-                "rm -rf \$L; mkdir \$L && " +
-                "{ (sleep $delaySeconds; exec ${SubscriptionNames.SCRIPT} $mode) </dev/null >/dev/null 2>&1 & echo \$! > \$L/pid; echo STARTED; }; fi",
+            "XK_CONFIG_LOCK=$LOCK\n" + helpers + "\n" +
+                "if xk_config_lock; then " +
+                "(sleep ${delaySeconds.coerceAtLeast(1)}; exec ${SubscriptionNames.SCRIPT} $mode) </dev/null >/dev/null 2>&1 & " +
+                "echo \$! > $LOCK/pid && echo STARTED; else $busy; fi",
             timeout = 10000
-        ).stdout
-        return "STARTED" in out
+        )
+        check(out.exitCode == 0 && out.stdout.trim() in setOf("STARTED", "QUEUED", "BUSY")) {
+            "Не удалось запустить проверку подписки"
+        }
+        return out.stdout.trim() == "STARTED"
     }
 
     private suspend fun installScript(configPath: String, settings: SubscriptionSettings) {
@@ -267,7 +277,7 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
 
     internal fun cronLines(settings: SubscriptionSettings): List<String> = listOf(
         "${settings.minute} ${settings.hour} * * * ${SubscriptionNames.SCRIPT} daily >/dev/null 2>&1",
-        "*/30 * * * * ${SubscriptionNames.SCRIPT} check >/dev/null 2>&1"
+        "${if (settings.minute % 30 == 0) "15,45" else "*/30"} * * * * ${SubscriptionNames.SCRIPT} check >/dev/null 2>&1"
     )
 
     private suspend fun installCron(settings: SubscriptionSettings) {

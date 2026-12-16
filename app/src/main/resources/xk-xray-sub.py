@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path('/opt/etc/xkeen-android/xray-subscription')
 CONFIGS = Path('/opt/etc/xray/configs')
-INIT = '/opt/etc/init.d/S99xkeen'
+INIT_DIR = Path('/opt/etc/init.d')
 CRON = Path('/opt/var/spool/cron/crontabs/root')
 SCRIPT = ROOT / 'subscription.py'
 LOCK = Path('/tmp/xkeen-xray-subscription.lock')
@@ -183,10 +183,17 @@ def download(url):
         if target.stat().st_size > MAX_BYTES: raise Failure('Подписка превышает 8 МБ')
         return target.read_text(encoding='utf-8-sig')
 
+def xray_service():
+    try:
+        scripts = [p for p in INIT_DIR.glob('S[0-9][0-9]xkeen') if p.is_file() and os.access(p, os.X_OK)]
+        if not scripts or not all(p.samefile(scripts[0]) for p in scripts): return None
+        text = scripts[0].read_text()
+    except OSError: return None
+    match = re.search(r"""^[ \t]*name_client[ \t]*=[ \t]*["']?([\w-]+)["']?[ \t]*(?:#.*)?$""", text, re.M)
+    return str(scripts[0]) if match and match.group(1) == 'xray' else None
+
 def core_active():
-    try: text = Path(INIT).read_text()
-    except OSError: return False
-    return bool(re.search(r'^\s*name_client\s*=\s*[\"\']?xray[\"\']?\s*$', text, re.M)) and run(['pidof', 'xray']).returncode == 0
+    return xray_service() is not None and run(['pidof', 'xray']).returncode == 0
 
 def require_core():
     if not core_active(): raise Failure('Xray не активен; обновление отложено до его запуска')
@@ -268,7 +275,7 @@ def measure(nodes, top, previous, geo_only=False, check=False):
         old_best = [by_key[k] for k in previous.get('best', []) if k in by_key and delays[k] is not None]
         old_geo = previous.get('geo_key')
         if check and len(old_best) >= min(3, top) and time.time() - previous.get('last_bench', 0) < 7*86400:
-            if old_geo in by_key and probe.geo(by_key[old_geo])[0]: return None
+            if previous.get('geo_verified') and old_geo in by_key and probe.geo(by_key[old_geo])[0]: return None
             geo_only = True
         ranked = []
         if geo_only and old_best:
@@ -291,12 +298,13 @@ def measure(nodes, top, previous, geo_only=False, check=False):
             geo_results.append({'name': node['name'], 'ok': ok, 'reason': reason})
             if ok: passing.append(node)
             if len(passing) >= 5: break
-        # Keep a previously verified GEO node if no new candidate passes, even if the provider removed it.
-        geo_nodes = passing or previous.get('geo_nodes') or [best[0]]
+        # Only confirmed nodes from this provider qualify for retention.
+        verified = passing or (previous.get('geo_nodes') if previous.get('geo_verified') else [])
+        geo_nodes = verified or [best[0]]
         geo = geo_nodes[0]
         best_keys = {n['key'] for n in best}
         for row in ranked: row['chosen'] = row['key'] in best_keys
-        return {'best': best, 'geo_nodes': geo_nodes, 'geo_key': geo['key'], 'servers': ranked,
+        return {'best': best, 'geo_nodes': geo_nodes, 'geo_key': geo['key'], 'geo_verified': bool(verified), 'servers': ranked,
                 'geo': {'servers': geo_results}, 'last_bench': previous.get('last_bench', 0) if geo_only and old_best else int(time.time())}
 
 def add_geo_rules(rules):
@@ -351,7 +359,9 @@ def test_config(directory):
     if result.returncode: raise Failure('Новый конфиг не прошёл проверку Xray; рабочие файлы сохранены')
 
 def restart():
-    result = run([INIT, 'restart'], timeout=60)
+    service = xray_service()
+    if service is None: return False
+    result = run([service, 'restart'], timeout=60)
     if result.returncode: return False
     time.sleep(2)
     for _ in range(10):
@@ -381,14 +391,16 @@ def commit(originals, updates):
                 else: (CONFIGS/name).unlink(missing_ok=True)
             if not restart(): raise Failure('Не удалось подтвердить откат Xray. Копия: ' + str(backup))
             raise Failure('Обновление не применено; прежний конфиг восстановлен')
-        for old in sorted((ROOT/'backups').iterdir())[:-5]: shutil.rmtree(old)
+        with contextlib.suppress(OSError):
+            for old in sorted((ROOT/'backups').iterdir())[:-5]: shutil.rmtree(old)
 
 def cron_content(old, settings):
     lines = [line for line in old.splitlines() if str(SCRIPT) not in line]
     if settings.get('enabled'):
         hour, minute = map(int, settings['dailyTime'].split(':'))
         lines += ['%d %d * * * /opt/bin/python3 %s daily >/dev/null 2>&1' % (minute, hour, SCRIPT),
-                  '*/30 * * * * /opt/bin/python3 %s check >/dev/null 2>&1' % SCRIPT]
+                  '%s * * * * /opt/bin/python3 %s check >/dev/null 2>&1' %
+                  ('15,45' if minute % 30 == 0 else '*/30', SCRIPT)]
     return '\n'.join(lines) + ('\n' if lines else '')
 
 def set_cron(settings):
@@ -402,19 +414,106 @@ def set_cron(settings):
         with contextlib.suppress(Exception): run(['/opt/etc/init.d/S05crond', 'restart'], timeout=20)
         raise Failure('Не удалось включить расписание crond; проверьте службу cron')
 
+def checksum(data):
+    return hashlib.sha256(data).hexdigest() if data is not None else None
+
+def existing(path):
+    return path.read_bytes() if path.exists() else None
+
+def recover():
+    # File copies and the marker survive a terminated worker. Recovery is idempotent.
+    journal = ROOT/'transaction'
+    marker = journal/'pending.json'
+    if not marker.exists(): return
+    record = read(marker)
+    for name, expected in record['configs'].items():
+        target = CONFIGS/name
+        original = existing(journal/name)
+        current = existing(target)
+        if current == original: continue
+        if checksum(current) != expected:
+            raise Failure('Конфиг изменён извне. Проверьте копию ' + str(journal))
+        (journal/'reload').touch()
+        if original is None: target.unlink()
+        else: atomic(target, original)
+    for name in record['metadata']:
+        original = existing(journal/name)
+        if original is None: (ROOT/name).unlink(missing_ok=True)
+        elif existing(ROOT/name) != original: atomic(ROOT/name, original)
+    if record['cron']:
+        old = (journal/'cron').read_bytes()
+        current = existing(CRON) or b''
+        if old != current:
+            # Preserve unrelated schedules added during the job.
+            def unrelated(data):
+                return [x for x in data.splitlines() if str(SCRIPT).encode() not in x]
+            if unrelated(current) != unrelated(old):
+                lines = unrelated(current) + [x for x in old.splitlines() if str(SCRIPT).encode() in x]
+                old = b''.join(x + b'\n' for x in lines)
+            atomic(CRON, old)
+            if run(['/opt/etc/init.d/S05crond','restart'], timeout=20).returncode:
+                raise Failure('Проверьте восстановление расписания crond')
+    if (journal/'reload').exists() and core_active() and not restart():
+        raise Failure('Проверьте восстановление Xray')
+    marker.unlink()
+    shutil.rmtree(journal, ignore_errors=True)
+
+def publish(originals, updates, metadata, schedule=None):
+    # Prepare metadata on the same filesystem. No live file changes before the marker.
+    journal = ROOT/'transaction'
+    if journal.exists():
+        if (journal/'pending.json').exists(): raise Failure('Требуется завершить восстановление')
+        shutil.rmtree(journal)
+    journal.mkdir(mode=0o700)
+    changes = {name: raw for name, raw in updates.items() if originals.get(name) != raw}
+    for name in changes:
+        if name in originals: atomic(journal/name, originals[name])
+    for name, data in metadata.items():
+        old = existing(ROOT/name)
+        if old is not None: atomic(journal/name, old)
+        atomic(journal/('next-'+name), data)
+    if schedule is not None: atomic(journal/'cron', existing(CRON) or b'')
+    marker = journal/'pending.json'
+    save(marker, {'configs': {k: checksum(v) for k,v in changes.items()},
+                  'metadata': list(metadata), 'cron': schedule is not None})
+    try:
+        if schedule is not None: set_cron(schedule)
+        for name in metadata: os.replace(journal/('next-'+name), ROOT/name)
+        if changes: commit(originals, changes)
+        marker.unlink()
+    except Exception:
+        recover()
+        raise
+    shutil.rmtree(journal, ignore_errors=True)
+
+SNAPSHOT_NOTICE = 'Конфиг серверов заменён. Автообновление приостановлено. Проверьте ссылку и сохраните настройки подписки.'
+
+def snapshot_replaced(state, managed):
+    return bool(state.get('managed_hash')) and state['managed_hash'] != checksum(managed)
+
 def worker(mode, request=None):
+    recover()
     settings = read(ROOT/'settings.json')
     previous = read(ROOT/'state.json')
     if mode == 'disable':
-        settings['enabled'] = False; set_cron(settings); save(ROOT/'settings.json', settings)
+        settings['enabled'] = False
+        publish({}, {}, {'settings.json': json.dumps(settings)}, settings)
         return
-    if mode == 'configure': settings = validate_settings(read(request))
+    if mode == 'configure':
+        incoming = validate_settings(read(request))
+        if settings.get('url') != incoming['url']: previous = {}
+        settings = incoming
     elif not settings.get('enabled'): return
     require_core()
     originals = snapshot()
     if '05_routing.json' not in originals: raise Failure('Не найден 05_routing.json')
+    # A restored or imported snapshot does not include the source router's URL or schedule.
+    if snapshot_replaced(previous, originals.get(MANAGED)):
+        if mode != 'configure': raise Failure(SNAPSHOT_NOTICE)
+        previous = {}
     cached = ROOT/'source.txt'
-    raw = cached.read_text() if mode in ('bench', 'geo') and cached.exists() else download(settings['url'])
+    use_cache = mode in ('bench', 'geo') and cached.exists()
+    raw = cached.read_text() if use_cache else download(settings['url'])
     nodes = parse_feed(raw)
     digest = hashlib.sha256(raw.encode()).hexdigest()
     selected = measure(nodes, settings['topN'], previous, geo_only=mode == 'geo',
@@ -423,18 +522,15 @@ def worker(mode, request=None):
         previous['last_check'] = int(time.time()); previous['last_error'] = ''; save(ROOT/'state.json', previous); return
     first = MANAGED not in originals
     updates = prepare(originals, selected, first)
-    # Configure cron before committing so a schedule failure never replaces the running config.
-    old_cron = CRON.read_bytes() if CRON.exists() else b''
-    if mode == 'configure': set_cron(settings)
-    try: commit(originals, updates)
-    except Exception:
-        if mode == 'configure': atomic(CRON, old_cron); run(['/opt/etc/init.d/S05crond', 'restart'], timeout=20)
-        raise
-    atomic(cached, raw)
     state = dict(selected)
     state['best'] = [n['key'] for n in selected['best']]
-    state.update({'source_hash': digest, 'last_update': int(time.time()), 'last_error': '', 'count': len(nodes)})
-    save(ROOT/'state.json', state); save(ROOT/'settings.json', settings)
+    state.update({'source_hash': digest, 'managed_hash': checksum(updates[MANAGED]),
+                  'last_update': previous.get('last_update', 0) if use_cache else int(time.time()),
+                  'last_error': '', 'count': len(nodes)})
+    metadata = {'state.json': json.dumps(state, ensure_ascii=False)}
+    if not use_cache: metadata['source.txt'] = raw
+    if mode == 'configure': metadata['settings.json'] = json.dumps(settings)
+    publish(originals, updates, metadata, settings if mode == 'configure' else None)
 
 def acquire():
     LOCK.parent.mkdir(parents=True, exist_ok=True)
@@ -448,6 +544,8 @@ def status():
     try: fd = acquire(); os.close(fd)
     except Failure: running = True
     settings = read(ROOT/'settings.json'); state = read(ROOT/'state.json')
+    if settings.get('enabled') and not running and snapshot_replaced(state, existing(CONFIGS/MANAGED)):
+        state = {'last_error': SNAPSHOT_NOTICE}
     cron = CRON.read_text() if CRON.exists() else ''
     return {'enabled': settings.get('enabled', False), 'url': settings.get('url', ''),
             'settings': {'topN': settings.get('topN', 10), 'dailyTime': settings.get('dailyTime', '04:00')},
@@ -466,6 +564,7 @@ def main(args):
         staged, manifest = Path(args[1]), read(args[2])
         fd = acquire()
         try:
+            recover()
             originals = snapshot()
             for name, digest in manifest.items():
                 if name not in originals or hashlib.sha256(originals[name]).hexdigest() != digest:
@@ -480,6 +579,7 @@ def main(args):
             raise Failure('Неизвестный файл Xray')
         fd = acquire()
         try:
+            recover()
             actual = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else 'missing'
             if actual != expected: raise Failure('Конфиг изменился на роутере. Обновите экран и повторите действие')
             atomic(path, staged.read_bytes())
@@ -497,11 +597,19 @@ def main(args):
         finally: os.close(fd)
         print('STARTED'); return
     if mode == 'worker': fd = int(args[1]); mode = args[2]; request = args[3] or None
-    else: fd = acquire(); request = None
+    else:
+        request = None
+        try: fd = acquire()
+        except Failure:
+            if mode != 'daily': raise
+            (ROOT/'daily.pending').touch()
+            return
+        if mode == 'check' and (ROOT/'daily.pending').exists(): mode = 'daily'
     try:
         # SIGTERM closes temporary probes and rolls back through regular exception handling.
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(Failure('Обновление прервано')))
         worker(mode, request)
+        if mode in ('daily', 'configure', 'disable'): (ROOT/'daily.pending').unlink(missing_ok=True)
     except Exception as error:
         state = read(ROOT/'state.json')
         state['last_error'] = str(error) if isinstance(error, Failure) else 'Ошибка обновления; проверьте доступность роутера и свободное место'

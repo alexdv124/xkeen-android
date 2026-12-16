@@ -1,5 +1,6 @@
 package com.xkeen.android.data.remote
 
+import com.xkeen.android.data.ssh.sha256Hex
 import org.yaml.snakeyaml.DumperOptions
 import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
@@ -27,6 +28,16 @@ internal class MihomoConfigEditor {
         return ((providers[SubscriptionNames.PROVIDER] as? Map<*, *>)?.get("url") as? String)?.takeIf { it.isNotBlank() }
     }
 
+    /** Only the download of the managed subscription should bypass the routing rules. */
+    fun directSubscription(raw: String): String {
+        val config = document(raw)
+        val providers = map(config["proxy-providers"])
+        val provider = map(providers[SubscriptionNames.PROVIDER])
+        if (provider["proxy"] == "DIRECT") return raw
+        config["proxy-providers"] = providers + (SubscriptionNames.PROVIDER to (provider + ("proxy" to "DIRECT")))
+        return yaml.dump(config)
+    }
+
     /**
      * Adds (or updates) the app-managed subscription: an HTTP proxy-provider that Mihomo refreshes
      * itself, SUB-BEST (url-test over the servers picked by the router-side benchmark, via `filter`),
@@ -48,10 +59,18 @@ internal class MihomoConfigEditor {
 
         val providers = LinkedHashMap<String, Any?>()
         (config["proxy-providers"] as? Map<*, *>)?.forEach { (k, v) -> providers[k.toString()] = v }
+        val previous = providers[SubscriptionNames.PROVIDER] as? Map<*, *>
+        val sameSource = previous?.get("url") == clean
+        // A different provider must never inherit another source's disk cache.
+        val path = when {
+            sameSource -> previous?.get("path") as? String ?: SubscriptionNames.PROVIDER_PATH
+            else -> "./providers/xk-sub-${sha256Hex(clean).take(24)}.yaml"
+        }
         providers[SubscriptionNames.PROVIDER] = linkedMapOf(
             "type" to "http",
             "url" to clean,
-            "path" to SubscriptionNames.PROVIDER_PATH,
+            "proxy" to "DIRECT",
+            "path" to path,
             // Safety net only: the router cron refreshes daily at the chosen time.
             "interval" to 86400,
             "health-check" to linkedMapOf(
@@ -87,7 +106,7 @@ internal class MihomoConfigEditor {
             "lazy" to false
         )
         // Keep the filter picked by the last benchmark when the settings are re-applied.
-        (oldBest?.get("filter") as? String)?.takeIf { it.isNotBlank() }?.let { best["filter"] = it }
+        if (sameSource) (oldBest?.get("filter") as? String)?.takeIf { it.isNotBlank() }?.let { best["filter"] = it }
         val all = linkedMapOf<String, Any?>(
             "name" to SubscriptionNames.ALL,
             "type" to "url-test",
@@ -106,7 +125,7 @@ internal class MihomoConfigEditor {
             "tolerance" to 50,
             "lazy" to false
         )
-        (groups.firstOrNull { name(it) == SubscriptionNames.GEO }?.get("filter") as? String)
+        if (sameSource) (groups.firstOrNull { name(it) == SubscriptionNames.GEO }?.get("filter") as? String)
             ?.takeIf { it.isNotBlank() }?.let { geo["filter"] = it }
         val bench = linkedMapOf<String, Any?>(
             "name" to SubscriptionNames.BENCH,
@@ -307,7 +326,7 @@ internal class MihomoConfigEditor {
             val target = parts.dropLastWhile { it in setOf("no-resolve", "src", "dst") }.lastOrNull()
             target == "DIRECT" && parts.firstOrNull() in setOf(
                 "SRC-IP-CIDR", "SRC-IP-CIDR6", "IP-CIDR", "IP-CIDR6",
-                "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX"
+                "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "AND"
             ) && !(parts.firstOrNull() == "DOMAIN-SUFFIX" && parts.getOrNull(1) in setOf("ru", "su", "рф"))
         }
         // Explicit direct routes beat geo-service defaults; broad RU GEOIP/GEOSITE

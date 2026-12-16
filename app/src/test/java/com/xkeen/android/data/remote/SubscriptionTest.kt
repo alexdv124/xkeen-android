@@ -10,6 +10,16 @@ private const val SUB_URL = "https://sub.example.com/api/sub/abc123?client=mihom
 class SubscriptionEditorTest {
     private val editor = MihomoConfigEditor()
 
+    @Test fun migrationPreservesOtherProviderSettings() {
+        val raw = editor.enableSubscription(MIHOMO_CONFIG, SUB_URL)
+        val old = raw.replace("proxy: DIRECT", "header: {Accept: [text/plain]}")
+        assertNotEquals(raw, old)
+        val upgraded = editor.directSubscription(old)
+        val expected = old.replace("header: {Accept: [text/plain]}", "header: {Accept: [text/plain]}\n    proxy: DIRECT")
+        assertEquals(parseYaml(expected), parseYaml(upgraded))
+        assertEquals(upgraded, editor.directSubscription(upgraded))
+    }
+
     @Test fun `enable adds provider groups listener and bench rule while preserving the rest`() {
         val before = parseYaml(MIHOMO_CONFIG)
         val result = parseYaml(editor.enableSubscription(MIHOMO_CONFIG, SUB_URL))
@@ -22,7 +32,8 @@ class SubscriptionEditorTest {
         val sub = providers.getValue(SubscriptionNames.PROVIDER)
         assertEquals("http", sub["type"])
         assertEquals(SUB_URL, sub["url"])
-        assertEquals(SubscriptionNames.PROVIDER_PATH, sub["path"])
+        assertEquals("DIRECT", sub["proxy"])
+        assertTrue(sub["path"].toString().startsWith("./providers/xk-sub-"))
 
         val groups = entries(result, "proxy-groups").associateBy { it["name"] }
         assertEquals(listOf(SubscriptionNames.BEST, SubscriptionNames.ALL, "AUTO", "proxy-old"), groups.getValue("PROXY")["proxies"])
@@ -51,7 +62,7 @@ class SubscriptionEditorTest {
         val withFilter = once.replace("name: SUB-BEST", "name: SUB-BEST\n  filter: ^(?:a|b)$")
         val parsed = parseYaml(withFilter)
         assertEquals("^(?:a|b)$", entries(parsed, "proxy-groups").first { it["name"] == SubscriptionNames.BEST }["filter"])
-        val twice = parseYaml(editor.enableSubscription(withFilter, "https://other.example.com/sub"))
+        val twice = parseYaml(editor.enableSubscription(withFilter, SUB_URL))
         val groups = entries(twice, "proxy-groups")
         assertEquals(1, groups.count { it["name"] == SubscriptionNames.BEST })
         assertEquals("^(?:a|b)$", groups.first { it["name"] == SubscriptionNames.BEST }["filter"])
@@ -61,7 +72,7 @@ class SubscriptionEditorTest {
         val twiceRules = twice["rules"] as List<String>
         assertEquals(1, twiceRules.count { it == SubscriptionNames.BENCH_RULE })
         assertEquals(1, twiceRules.count { it == "DOMAIN-SUFFIX,elevenlabs.io,SUB-GEO" })
-        assertEquals("https://other.example.com/sub", editor.subscriptionUrl(editor.enableSubscription(withFilter, "https://other.example.com/sub")))
+        assertEquals(SUB_URL, editor.subscriptionUrl(editor.enableSubscription(withFilter, SUB_URL)))
     }
 
     @Test fun `disable restores the original structure`() {
@@ -183,7 +194,7 @@ class SubscriptionRemoteTest {
         assertEquals(
             listOf(
                 "30 3 * * * ${SubscriptionNames.SCRIPT} daily >/dev/null 2>&1",
-                "*/30 * * * * ${SubscriptionNames.SCRIPT} check >/dev/null 2>&1"
+                "15,45 * * * * ${SubscriptionNames.SCRIPT} check >/dev/null 2>&1"
             ),
             remote.cronLines(SubscriptionSettings(10, "03:30"))
         )

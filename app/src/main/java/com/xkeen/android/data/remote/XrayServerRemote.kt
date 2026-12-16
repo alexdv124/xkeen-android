@@ -41,7 +41,7 @@ class XrayServerRemote(private val ssh: SshConnection) {
                     "Конфиг изменился во время операции. Повторите удаление"
                 }
                 // Do not accidentally restart another core if it was changed outside this screen.
-                checked("grep -q '^name_client=\"xray\"' /opt/etc/init.d/S99xkeen")
+                checked(XkeenService.requireXray)
                 withContext(NonCancellable) {
                     if (ssh.exec("test -f '${XraySubscriptionRemote.SCRIPT}' && echo XK_SUB").stdout.trim() == "XK_SUB") {
                         val expected = kotlinx.serialization.json.buildJsonObject {
@@ -92,7 +92,7 @@ class XrayServerRemote(private val ssh: SshConnection) {
     private fun sha256(value: String): String = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 
     private suspend fun restart(): Boolean {
-        val result = ssh.exec("/opt/etc/init.d/S99xkeen restart 2>&1", timeout = 30000)
+        val result = ssh.exec(XkeenService.restartXray, timeout = 30000)
         if (result.exitCode != 0) return false
         repeat(5) {
             if (ssh.exec("pidof xray").stdout.trim().isNotEmpty()) return true

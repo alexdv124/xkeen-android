@@ -4,9 +4,9 @@ import com.xkeen.android.data.ssh.SshConnection
 import com.xkeen.android.domain.model.ConfigTestResult
 import com.xkeen.android.domain.model.CoreState
 import com.xkeen.android.domain.model.CoreSwitchResult
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.delay
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -86,12 +86,9 @@ class RouterCommands(private val ssh: SshConnection) {
         return latest
     }
 
-    private suspend fun startXkeenQuietly(): String {
-        return ssh.exec("fd_out=true /opt/etc/init.d/S99xkeen start on 2>&1", timeout = 30000).stdout
-    }
-
-    private suspend fun stopXkeenQuietly(): String {
-        return ssh.exec("/opt/etc/init.d/S99xkeen stop 2>&1", timeout = 30000).stdout
+    private suspend fun selectedService(): ProxyCore {
+        val result = ssh.exec(XkeenService.configuredCore)
+        return if (result.exitCode == 0) ProxyCore.fromCliName(result.stdout.trim()) else ProxyCore.UNKNOWN
     }
 
     suspend fun getStatus(): RouterStatus {
@@ -160,10 +157,7 @@ class RouterCommands(private val ssh: SshConnection) {
 
     suspend fun getCoreState(withConfigTests: Boolean = false): CoreState {
         val statusText = ssh.exec("xkeen -status 2>&1 || true").stdout.trim()
-        val configuredCoreText = ssh.exec(
-            "grep -m1 '^name_client=' /opt/etc/init.d/S99xkeen 2>/dev/null | cut -d'\"' -f2 || true"
-        ).stdout.trim()
-        val configuredCore = ProxyCore.fromCliName(configuredCoreText)
+        val configuredCore = selectedService()
 
         val xrayInstalled = ssh.exec("command -v xray 2>/dev/null || true").stdout.trim().isNotEmpty()
         val mihomoInstalled = ssh.exec("command -v mihomo 2>/dev/null || true").stdout.trim().isNotEmpty()
@@ -216,14 +210,16 @@ class RouterCommands(private val ssh: SshConnection) {
     }
 
     suspend fun findMihomoConfigPath(): String {
-        return ssh.exec(
+        val result = ssh.exec(
             "for f in " +
                 "/opt/etc/mihomo/config.yaml /opt/etc/mihomo/config.yml " +
                 "/opt/etc/mihomo/*.yaml /opt/etc/mihomo/*.yml " +
                 "/opt/etc/xkeen/mihomo.yaml /opt/etc/xkeen/mihomo.yml; do " +
                 "[ -f \"\$f\" ] && echo \"\$f\" && break; " +
             "done 2>/dev/null"
-        ).stdout.trim().lineSequence().firstOrNull().orEmpty()
+        )
+        check(result.exitCode in 0..1) { "Не удалось проверить наличие конфига Mihomo" }
+        return result.stdout.trim().lineSequence().firstOrNull().orEmpty()
     }
 
     suspend fun testCoreConfig(core: ProxyCore): ConfigTestResult {
@@ -241,14 +237,7 @@ class RouterCommands(private val ssh: SshConnection) {
                         timeout = 30000
                     )
                     val out = result.stdout
-                    // mihomo -t exits 0 on success. Trust the exit code; only fall back to
-                    // string-matching when the code is unknown (-1, e.g. the call timed out).
-                    val ok = when {
-                        result.exitCode == 0 -> true
-                        result.exitCode > 0 -> false
-                        else -> "test is successful" in out.lowercase()
-                    }
-                    ConfigTestResult(ok, out)
+                    ConfigTestResult(result.exitCode == 0, out)
                 }
             }
             ProxyCore.UNKNOWN -> ConfigTestResult(false, "Активное ядро не определено")
@@ -257,14 +246,18 @@ class RouterCommands(private val ssh: SshConnection) {
 
     suspend fun backupCoreConfigs(): String {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val backupDir = "/opt/etc/xkeen/android-backups/$timestamp"
-        ssh.exec(
-            "mkdir -p \"$backupDir\"; " +
-                "if [ -d ${Paths.CONFIGS_DIR} ]; then mkdir -p \"$backupDir/xray\"; cp -a ${Paths.CONFIGS_DIR}/*.json \"$backupDir/xray/\" 2>/dev/null; fi; " +
-                "if [ -d /opt/etc/mihomo ]; then mkdir -p \"$backupDir/mihomo\"; cp -a /opt/etc/mihomo/. \"$backupDir/mihomo/\" 2>/dev/null; fi; " +
-                "if [ -f /opt/etc/ndm/netfilter.d/xkeen-quic-reject.sh ]; then mkdir -p \"$backupDir/netfilter.d\"; cp -a /opt/etc/ndm/netfilter.d/xkeen-quic-reject.sh \"$backupDir/netfilter.d/\"; fi; " +
-                "echo \"$backupDir\""
+        val backupDir = "/opt/etc/xkeen/android-backups/$timestamp-${java.util.UUID.randomUUID()}"
+        val result = ssh.exec(
+            "set -e; umask 077; mkdir -p /opt/etc/xkeen/android-backups; mkdir '$backupDir.partial'; " +
+                "trap 'rm -rf $backupDir.partial' EXIT; cd '$backupDir.partial'; " +
+                "if [ -d ${Paths.CONFIGS_DIR} ]; then mkdir xray; " +
+                "for f in ${Paths.CONFIGS_DIR}/*.json; do [ -f \"\$f\" ] || continue; cp -a \"\$f\" xray/; done; fi; " +
+                "if [ -d /opt/etc/mihomo ]; then mkdir mihomo; cp -a /opt/etc/mihomo/. mihomo/; fi; " +
+                "if [ -f $quicHookPath ]; then mkdir netfilter.d; cp -a $quicHookPath netfilter.d/; fi; " +
+                "mv '$backupDir.partial' '$backupDir'; trap - EXIT",
+            timeout = 90000
         )
+        check(result.exitCode == 0) { "Не удалось сохранить копию перед изменением ядра" }
         return backupDir
     }
 
@@ -321,6 +314,9 @@ class RouterCommands(private val ssh: SshConnection) {
         }
 
         val before = getCoreState(withConfigTests = false)
+        if (before.activeCore == ProxyCore.UNKNOWN || before.activeCore != selectedService()) {
+            return CoreSwitchResult(false, "Не удалось однозначно определить службу XKeen и исходное ядро")
+        }
         val backupId = backupCoreConfigs()
 
         val targetInstalled = when (target) {
@@ -348,52 +344,64 @@ class RouterCommands(private val ssh: SshConnection) {
             )
         }
 
-        val switchCommand = when (target) {
-            ProxyCore.XRAY -> "xkeen -xray"
-            ProxyCore.MIHOMO -> "xkeen -mihomo"
-            ProxyCore.UNKNOWN -> ""
-        }
-        val switchOut = ssh.exec("$switchCommand 2>&1", timeout = 90000).stdout
-        val startOut = startXkeenQuietly()
-        delay(1500)
+        // Once a switch starts, dismissing the dialog must not interrupt recovery.
+        return withContext(NonCancellable) {
+            val previous = before.activeCore
+            val details = StringBuilder()
+            suspend fun command(cmd: String, timeout: Int = 90000): Boolean {
+                val result = ssh.exec(cmd, timeout)
+                details.appendLine(result.stdout.takeLast(800))
+                return result.exitCode == 0
+            }
+            suspend fun isRestored(): Boolean {
+                if (selectedService() != previous) return false
+                val state = getCoreState()
+                return state.activeCore == previous && state.xrayRunning == before.xrayRunning &&
+                    state.mihomoRunning == before.mihomoRunning
+            }
+            try {
+                val switched = command("xkeen -${target.cliName} 2>&1") && selectedService() == target
+                val alreadyStarted = switched && getCoreState().let { it.activeCore == target && it.activeRunning }
+                if (switched && (alreadyStarted || command(XkeenService.start, 30000))) {
+                    val after = waitForCore(target)
+                    if (after.activeCore == target && after.activeRunning) {
+                        return@withContext CoreSwitchResult(true, "Переключено на ${target.title}", backupId,
+                            detail = details.toString().takeLast(1600))
+                    }
+                }
+            } catch (e: Exception) {
+                details.appendLine(e.message)
+            }
 
-        val after = waitForCore(target)
-        val targetRunning = when (target) {
-            ProxyCore.XRAY -> after.xrayRunning
-            ProxyCore.MIHOMO -> after.mihomoRunning
-            ProxyCore.UNKNOWN -> false
-        }
-        if (after.activeCore == target && targetRunning) {
-            return CoreSwitchResult(
-                ok = true,
-                message = "Переключено на ${target.title}",
+            val restored = try {
+                if (isRestored()) true
+                else {
+                    // A failed command may have already changed the running service.
+                    command(XkeenService.stop, 30000)
+                    command("xkeen -${previous.cliName} 2>&1")
+                    if (selectedService() == previous) {
+                        if (before.activeRunning && !isRestored()) {
+                            command(XkeenService.start, 30000)
+                            waitForCore(previous, attempts = 5)
+                        } else if (!before.activeRunning && !isRestored()) {
+                            command(XkeenService.stop, 30000)
+                        }
+                    }
+                    isRestored()
+                }
+            } catch (e: Exception) {
+                details.appendLine(e.message)
+                false
+            }
+            CoreSwitchResult(
+                ok = false,
+                message = if (restored) "Переключение не удалось. Восстановлено исходное состояние ${previous.title}"
+                    else "Переключение не удалось. Откат не подтверждён, проверьте состояние XKeen",
                 backupId = backupId,
-                detail = (switchOut + "\n--- start ---\n" + startOut).takeLast(1600)
+                rolledBack = restored,
+                detail = details.toString().takeLast(2200)
             )
         }
-
-        val rollbackCore = if (before.activeCore != ProxyCore.UNKNOWN) before.activeCore else ProxyCore.XRAY
-        val stopOut = stopXkeenQuietly()
-        delay(1500)
-        val rollbackCommand = when (rollbackCore) {
-            ProxyCore.XRAY -> "xkeen -xray"
-            ProxyCore.MIHOMO -> "xkeen -mihomo"
-            ProxyCore.UNKNOWN -> "xkeen -xray"
-        }
-        val rollbackOut = ssh.exec("$rollbackCommand 2>&1", timeout = 90000).stdout
-        delay(1500)
-        return CoreSwitchResult(
-            ok = false,
-            message = "Переключение не удалось; прокси остановлен, ядро возвращено на ${rollbackCore.title}",
-            backupId = backupId,
-            rolledBack = true,
-            detail = (
-                switchOut +
-                    "\n--- start ---\n" + startOut +
-                    "\n--- stop for direct internet ---\n" + stopOut +
-                    "\n--- rollback core ---\n" + rollbackOut
-            ).takeLast(2200)
-        )
     }
 
     suspend fun getObservatoryState(): ObservatoryState {
@@ -478,48 +486,42 @@ class RouterCommands(private val ssh: SshConnection) {
     }
 
     suspend fun testConfig(): ConfigTestResult {
-        val out = ssh.exec(
+        val result = ssh.exec(
             "XRAY_LOCATION_ASSET=/opt/etc/xray/dat " +
             "XRAY_LOCATION_CONFDIR=/opt/etc/xray/configs " +
             "xray run -test -confdir /opt/etc/xray/configs/ 2>&1",
             timeout = 20000
-        ).stdout
+        )
         return ConfigTestResult(
-            ok = "Configuration OK" in out,
-            output = out
+            ok = result.exitCode == 0 && "Configuration OK" in result.stdout,
+            output = result.stdout
         )
     }
 
-    /** Really restarts xkeen with the active core (unlike [restartXkeen] in Mihomo mode). */
-    suspend fun restartProxy(): Pair<Boolean, String> {
-        try {
-            ssh.exec("/opt/etc/init.d/S99xkeen restart 2>&1", timeout = 60000)
-        } catch (_: Exception) { }
-        val state = waitForCore(getCoreState().activeCore.takeIf { it != ProxyCore.UNKNOWN } ?: ProxyCore.UNKNOWN, attempts = 6)
-        return state.activeRunning to "${state.activeTitle} ${if (state.activeRunning) "перезапущен" else "не запустился!"}"
+    suspend fun restartXkeen(): Pair<Boolean, String> {
+        val target = getCoreState().activeCore
+        return if (target == ProxyCore.MIHOMO) MihomoConfigRemote(ssh).applyRoutingFromXray()
+        else restartProxy(target)
     }
 
-    suspend fun restartXkeen(): Pair<Boolean, String> {
-        // Routing UI edits Xray rules. Update only Mihomo rules so independently added
-        // servers, groups, DNS and controller settings survive subsequent routing changes.
-        val core = try { getCoreState().activeCore } catch (_: Exception) { ProxyCore.UNKNOWN }
-        if (core == ProxyCore.MIHOMO) {
-            return MihomoConfigRemote(ssh).applyRoutingFromXray()
-        }
+    suspend fun restartProxy(): Pair<Boolean, String> = restartProxy(getCoreState().activeCore)
 
-        try {
-            ssh.exec("/opt/etc/init.d/S99xkeen restart 2>&1", timeout = 30000)
-        } catch (_: Exception) { }
-
-        delay(4000)
-        val state = getCoreState()
-        val running = state.activeRunning
-        val detail = when (state.activeCore) {
-            ProxyCore.XRAY -> "xray ${state.xrayPid} ${state.xrayMem}".trim()
-            ProxyCore.MIHOMO -> "mihomo ${state.mihomoPid} ${state.mihomoMem}".trim()
-            ProxyCore.UNKNOWN -> state.statusText
+    private suspend fun restartProxy(target: ProxyCore): Pair<Boolean, String> {
+        if (target == ProxyCore.UNKNOWN) return false to "Не удалось определить активное ядро"
+        val test = testCoreConfig(target)
+        if (!test.ok) return false to "Конфиг ${target.title} не прошёл проверку. Перезапуск отменён"
+        val command = XkeenService.resolve +
+            "[ \"\$configured\" = '${target.cliName}' ] && \"\$init\" restart 2>&1"
+        val result = ssh.exec(command, timeout = 60000)
+        if (result.exitCode != 0) return false to when {
+            "XK_SERVICE_MISSING" in result.stderr -> "Не найден исполняемый скрипт запуска XKeen"
+            "XK_SERVICE_AMBIGUOUS" in result.stderr -> "Найдено несколько скриптов запуска XKeen"
+            result.exitCode < 0 -> "Роутер не подтвердил перезапуск ${target.title}"
+            else -> "Не удалось перезапустить ${target.title}. Проверьте выбранное ядро и службу XKeen"
         }
-        return Pair(running, detail)
+        val state = waitForCore(target, attempts = 6)
+        val ok = state.activeRunning && state.activeCore == target
+        return ok to "${target.title} ${if (ok) "перезапущен" else "не запустился"}"
     }
 
     // ========== QUIC fast-reject via iptables ==========
@@ -556,17 +558,19 @@ fi
         return try {
             if (enable) {
                 ssh.writeFileB64(quicHookPath, quicHookScript)
-                ssh.exec("chmod +x $quicHookPath && $quicHookPath")
+                check(ssh.exec("chmod +x $quicHookPath && $quicHookPath").exitCode == 0 &&
+                    isQuicRejectEnabled()) { "Не удалось включить блокировку QUIC" }
                 Pair(true, "QUIC fast-reject enabled")
             } else {
-                ssh.exec(
-                    "rm -f $quicHookPath; " +
+                val result = ssh.exec(
+                    "rm -f $quicHookPath || exit 1; " +
                     // Clean up current and any legacy rule placements
                     "iptables -t mangle -D PREROUTING -p udp --dport 443 -j ACCEPT 2>/dev/null; " +
                     "iptables -t mangle -D xkeen -p udp --dport 443 -j RETURN 2>/dev/null; " +
                     "iptables -D FORWARD -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; " +
                     "echo done"
                 )
+                check(result.exitCode == 0 && !isQuicRejectEnabled()) { "Не удалось снять блокировку QUIC" }
                 Pair(true, "QUIC fast-reject disabled")
             }
         } catch (e: Exception) {
@@ -724,15 +728,50 @@ fi
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val backupDir = "${Paths.CONFIGS_DIR}/backups/$timestamp"
         val mihomo = findMihomoConfigPath()
-        val result = ssh.exec(
-            "mkdir -p $backupDir && " +
-                "{ cp ${Paths.CONFIGS_DIR}/*.json $backupDir/ 2>/dev/null; " +
-                (if (mihomo.isNotBlank()) "cp ${shellQuote(mihomo)} $backupDir/$MIHOMO_BACKUP_NAME 2>/dev/null; " else "") +
-                "ls $backupDir | grep -q . && echo OK; }"
-        )
-        check("OK" in result.stdout) { "Не удалось создать бекап: нечего сохранять или нет места" }
+        val copyYaml = if (mihomo.isBlank()) ":" else
+            "cp ${shellQuote(mihomo)} $MIHOMO_BACKUP_NAME\nsame ${shellQuote(mihomo)} $MIHOMO_BACKUP_NAME"
+        val result = ssh.exec(backupCommand(backupDir, copyYaml))
+        check(result.exitCode == 0 && "XK_BACKUP_OK" in result.stdout.lines()) {
+            "Не удалось создать полную копию. Проверьте место, файлы конфигурации и повторите операцию"
+        }
         return timestamp
     }
+
+    internal fun backupCommand(backupDir: String, copyYaml: String): String = """
+        set -eu
+        umask 077
+        live=${Paths.CONFIGS_DIR}
+        dst=${shellQuote(backupDir)}
+        mkdir -p "${'$'}live/backups"
+        test ! -e "${'$'}dst"
+        tmp=${'$'}dst.partial-${'$'}${'$'}
+        mkdir "${'$'}tmp"
+        trap 'rm -rf "${'$'}tmp"' EXIT
+        cd "${'$'}tmp"
+        for src in "${'$'}live"/*.json; do
+            [ -f "${'$'}src" ] || continue
+            cp "${'$'}src" .
+        done
+        same() {
+            a=${'$'}(sha256sum "${'$'}1")
+            b=${'$'}(sha256sum "${'$'}2")
+            test "${'$'}{a%% *}" = "${'$'}{b%% *}"
+        }
+        $copyYaml
+        set -- *.json
+        if [ -f "${'$'}1" ]; then
+            test -s 04_outbounds.json
+            test -s 05_routing.json
+            for src in "${'$'}live"/*.json; do same "${'$'}src" "${'$'}{src##*/}"; done
+        else
+            test -f $MIHOMO_BACKUP_NAME
+        fi
+        sha256sum * > SHA256SUMS
+        sha256sum -c SHA256SUMS >/dev/null
+        mv "${'$'}tmp" "${'$'}dst"
+        trap - EXIT
+        echo XK_BACKUP_OK
+    """.trimIndent()
 
     suspend fun listBackups(): List<String> {
         val out = ssh.exec("ls -1 ${Paths.CONFIGS_DIR}/backups/ 2>/dev/null").stdout.trim()
@@ -749,65 +788,64 @@ fi
     suspend fun restoreBackup(timestamp: String): Pair<Boolean, String> {
         require(BACKUP_NAME.matches(timestamp)) { "Некорректное имя бекапа" }
         val backupDir = "${Paths.CONFIGS_DIR}/backups/$timestamp"
-        val listing = ssh.exec("ls $backupDir 2>/dev/null").stdout.lines().map { it.trim() }
-        val hasJson = listing.any { it.endsWith(".json") }
-        val hasMihomo = MIHOMO_BACKUP_NAME in listing
-        if (!hasJson && !hasMihomo) return false to "Бекап не найден"
-        val core = getCoreState().activeCore
-        val messages = mutableListOf<String>()
-
-        // The same staged, locked transaction as imports: failed validation cannot
-        // replace the file, and a failed reload rolls back before returning false.
-        if (hasMihomo) {
-            val raw = ssh.readFile("$backupDir/$MIHOMO_BACKUP_NAME")
-            val (ok, detail) = MihomoConfigRemote(ssh).restoreConfig(raw, apply = core == ProxyCore.MIHOMO)
-            if (!ok) return false to "Бекап $timestamp не восстановлен: $detail"
-            messages += detail
-        }
-        if (hasJson) {
-            val safety = backupConfigs()
-            val (ok, detail) = withContext(NonCancellable) {
-                try {
-                    check(ssh.exec("cp $backupDir/*.json ${Paths.CONFIGS_DIR}/").exitCode == 0) {
-                        "Не удалось скопировать файлы Xray"
-                    }
-                    val test = testConfig()
-                    check(test.ok) { "Конфиг Xray из бекапа не прошёл проверку: ${test.output.takeLast(200)}" }
-                    if (core == ProxyCore.XRAY) {
-                        check(restartProxy().first) { "Xray не запустился после восстановления" }
-                    }
-                    true to "Xray восстановлен"
-                } catch (e: Exception) {
-                    val rolledBack = runCatching {
-                        check(ssh.exec("cp ${Paths.CONFIGS_DIR}/backups/$safety/*.json ${Paths.CONFIGS_DIR}/").exitCode == 0)
-                        if (core == ProxyCore.XRAY) check(restartProxy().first)
-                    }.isSuccess
-                    false to ("${e.message}. " + if (rolledBack) "Прежний конфиг Xray восстановлен" else
-                        "Откат Xray не подтверждён, резервная копия: $safety")
-                }
+        val listed = ssh.exec("ls $backupDir 2>/dev/null")
+        val listing = listed.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        if (listed.exitCode != 0 || listing.isEmpty()) return false to "Бекап не найден"
+        if ("SHA256SUMS" in listing) {
+            val manifest = ssh.readFile("$backupDir/SHA256SUMS").lines().filter { it.isNotBlank() }
+                .map { it.drop(66) }.toSet()
+            check(manifest == listing - "SHA256SUMS" &&
+                ssh.exec("cd $backupDir && sha256sum -c SHA256SUMS").exitCode == 0) {
+                "Бекап неполный или повреждён"
             }
-            messages += detail
-            if (!ok) return false to messages.joinToString(". ")
         }
-        return true to "Бекап $timestamp: " + messages.joinToString(". ")
+        val json = listing.filter { it.endsWith(".json") }.associateWith {
+            require(Regex("[A-Za-z0-9_-][A-Za-z0-9_.-]*\\.json").matches(it))
+            ssh.readFile("$backupDir/$it")
+        }
+        val yaml = if (MIHOMO_BACKUP_NAME in listing) ssh.readFile("$backupDir/$MIHOMO_BACKUP_NAME") else null
+        if (json.isEmpty() && yaml == null) return false to "Бекап пуст"
+        val core = getCoreState().activeCore
+        if (core == ProxyCore.UNKNOWN) return false to "Не удалось определить активное ядро"
+        suspend fun restoreYaml(): Pair<Boolean, String> =
+            if (yaml == null) true to "" else MihomoConfigRemote(ssh).restoreConfig(yaml, apply = core == ProxyCore.MIHOMO)
+        if (json.isEmpty()) return restoreYaml()
+        val safety = backupConfigs()
+        return try {
+            XrayChanges(ssh).restore(json, core) { restoreYaml().requireSuccess() }
+            true to "Бекап $timestamp восстановлен. Предыдущая копия $safety"
+        } catch (e: Exception) {
+            false to "Ошибка восстановления. ${e.message}. Страховочная копия $safety"
+        }
     }
 
     suspend fun readAllConfigs(): Map<String, String> {
-        val files = listOf("01_log.json", "02_dns.json", "03_inbounds.json",
-            "04_outbounds.json", "05_routing.json", "06_policy.json", "07_observatory.json")
-        return files.associateWith { f ->
-            try { ssh.readFile("${Paths.CONFIGS_DIR}/$f") } catch (_: Exception) { "" }
-        }
-    }
-
-    private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
-
-    suspend fun writeAllConfigs(configs: Map<String, String>) {
-        for ((file, content) in configs) {
-            if (content.isNotBlank()) {
-                ssh.writeFileB64("${Paths.CONFIGS_DIR}/$file", content)
+        val result = linkedMapOf<String, String>()
+        for (name in managedFiles) {
+            try {
+                result[name] = ssh.readFile("${Paths.CONFIGS_DIR}/$name")
+            } catch (e: com.xkeen.android.data.ssh.RemoteFileReadException) {
+                if (e.reason != com.xkeen.android.data.ssh.RemoteFileReadFailure.MISSING) throw e
             }
         }
+        require(listOf("04_outbounds.json", "05_routing.json").all { !result[it].isNullOrBlank() }) {
+            "Не найдены обязательные конфиги Xray"
+        }
+        return result
+    }
+
+    private fun shellQuote(value: String): String = MihomoConfigTransaction.shellQuote(value)
+
+    suspend fun copyFrom(source: RouterCommands): String {
+        val configs = source.readAllConfigs()
+        val core = getCoreState().activeCore
+        val safety = backupConfigs()
+        try {
+            XrayChanges(ssh).restore(configs, core) {}
+        } catch (e: Exception) {
+            error("Копирование не завершено. ${e.message}. Страховочная копия $safety")
+        }
+        return if (core == ProxyCore.XRAY) "Xray проверен и перезапущен" else "Конфиг Xray проверен и сохранён. Активен Mihomo"
     }
 }
 

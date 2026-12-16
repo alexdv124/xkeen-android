@@ -5,6 +5,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.filled.FactCheck
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -13,6 +14,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.xkeen.android.data.remote.RouterCommands
+import com.xkeen.android.data.remote.XrayChanges
+import com.xkeen.android.data.remote.requireSuccess
 import com.xkeen.android.data.remote.XrayConfigRemote
 import com.xkeen.android.data.ssh.SshClient
 import com.xkeen.android.domain.model.*
@@ -30,9 +33,9 @@ fun RoutingScreen(sshClient: SshClient?) {
     var xraySubscription by remember { mutableStateOf(false) }
     var activeCore by remember { mutableStateOf(ProxyCore.XRAY) }
 
-    fun refresh() {
+    fun refresh(success: String? = null) {
         if (sshClient == null) return
-        loading = true; message = null
+        loading = true; message = success
         scope.launch {
             try {
                 val config = XrayConfigRemote(sshClient)
@@ -50,18 +53,10 @@ fun RoutingScreen(sshClient: SshClient?) {
         loading = true
         scope.launch {
             try {
-                val config = XrayConfigRemote(sshClient)
-                val cmds = RouterCommands(sshClient)
-                val (ok, msg) = config.applyPreset(preset, routingConfig.customRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
-                if (!ok) { message = msg; return@launch }
-                val test = cmds.testConfig()
-                if (!test.ok) {
-                    message = "Config test failed: ${test.output.takeLast(200)}"
-                    return@launch
-                }
-                cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }
-                message = "Применён: ${preset.title}"
-                refresh()
+                XrayChanges(sshClient).edit(applyMihomo = true) {
+                    applyPreset(preset, routingConfig.customRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
+                }.requireSuccess()
+                refresh("Применён: ${preset.title}")
             } catch (e: Exception) { message = e.message }
             finally { loading = false }
         }
@@ -113,7 +108,7 @@ fun RoutingScreen(sshClient: SshClient?) {
 
         PresetCard(
             title = "Всё напрямую",
-            description = "VPN отключён, трафик идёт через провайдера",
+            description = "Трафик идёт через провайдера. Правила VPN сохранены и временно отключены",
             icon = Icons.Default.PublicOff,
             selected = routingConfig.preset == RoutingPreset.ALL_DIRECT,
             onClick = { applyPresetAndRestart(RoutingPreset.ALL_DIRECT) }
@@ -141,17 +136,10 @@ fun RoutingScreen(sshClient: SshClient?) {
                         scope.launch {
                             loading = true
                             try {
-                                val cmds = RouterCommands(sshClient)
-                                val config = XrayConfigRemote(sshClient)
-                                val (ok, msg) = cmds.applyQuicReject(checked)
-                                if (!ok) { message = msg; return@launch }
-                                // Rebuild routing to remove any legacy UDP 443 xray block rule
-                                config.applyPreset(routingConfig.preset, routingConfig.customRoutes, checked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
-                                if (cmds.testConfig().ok) {
-                                    cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }
-                                    message = if (checked) "QUIC заблокирован (ICMP)" else "QUIC разблокирован"
-                                    refresh()
-                                } else { message = "Config test failed" }
+                                XrayChanges(sshClient).edit(applyMihomo = true, quic = checked) {
+                                    applyPreset(routingConfig.preset, routingConfig.customRoutes, checked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
+                                }.requireSuccess()
+                                refresh()
                             } catch (e: Exception) { message = e.message }
                             finally { loading = false }
                         }
@@ -182,14 +170,10 @@ fun RoutingScreen(sshClient: SshClient?) {
                         scope.launch {
                             loading = true
                             try {
-                                val config = XrayConfigRemote(sshClient)
-                                val cmds = RouterCommands(sshClient)
-                                config.applyPreset(routingConfig.preset, routingConfig.customRoutes, routingConfig.quicBlocked, checked, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
-                                if (cmds.testConfig().ok) {
-                                    cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }
-                                    message = if (checked) "YouTube через VPN" else "YouTube через geo-правила"
-                                    refresh()
-                                } else { message = "Config test failed" }
+                                XrayChanges(sshClient).edit(applyMihomo = true) {
+                                    applyPreset(routingConfig.preset, routingConfig.customRoutes, routingConfig.quicBlocked, checked, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
+                                }.requireSuccess()
+                                refresh()
                             } catch (e: Exception) { message = e.message }
                             finally { loading = false }
                         }
@@ -220,16 +204,11 @@ fun RoutingScreen(sshClient: SshClient?) {
                         scope.launch {
                             loading = true
                             try {
-                                val config = XrayConfigRemote(sshClient)
-                                val cmds = RouterCommands(sshClient)
-                                // Also strip any legacy Aqara custom routes so they don't duplicate the preset
                                 val cleaned = routingConfig.customRoutes.filterNot { it.comment.contains("Aqara") }
-                                config.applyPreset(routingConfig.preset, cleaned, routingConfig.quicBlocked, routingConfig.youtubeUnblock, checked, routingConfig.zonaDirect)
-                                if (cmds.testConfig().ok) {
-                                    cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }
-                                    message = if (checked) "Aqara через VPN" else "Aqara через geo-правила"
-                                    refresh()
-                                } else { message = "Config test failed" }
+                                XrayChanges(sshClient).edit(applyMihomo = true) {
+                                    applyPreset(routingConfig.preset, cleaned, routingConfig.quicBlocked, routingConfig.youtubeUnblock, checked, routingConfig.zonaDirect)
+                                }.requireSuccess()
+                                refresh()
                             } catch (e: Exception) { message = e.message }
                             finally { loading = false }
                         }
@@ -263,22 +242,10 @@ fun RoutingScreen(sshClient: SshClient?) {
                             scope.launch {
                                 loading = true
                                 try {
-                                    val config = XrayConfigRemote(sshClient)
-                                    val cmds = RouterCommands(sshClient)
-                                    val (ok, msg) = config.applyPreset(
-                                        routingConfig.preset, routingConfig.customRoutes,
-                                        routingConfig.quicBlocked, routingConfig.youtubeUnblock,
-                                        routingConfig.aqaraEnabled, checked
-                                    )
-                                    if (!ok) { message = msg; return@launch }
-                                    val test = cmds.testConfig()
-                                    if (test.ok) {
-                                        cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }
-                                        message = if (checked) "Zona напрямую" else "Zona по geo-правилам"
-                                        refresh()
-                                    } else {
-                                        message = "Config test failed: ${test.output.takeLast(200)}"
-                                    }
+                                    XrayChanges(sshClient).edit(applyMihomo = true) {
+                                        applyPreset(routingConfig.preset, routingConfig.customRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, checked)
+                                    }.requireSuccess()
+                                    refresh()
                                 } catch (e: Exception) { message = e.message }
                                 finally { loading = false }
                             }
@@ -319,12 +286,10 @@ fun RoutingScreen(sshClient: SshClient?) {
                                 scope.launch {
                                     loading = true
                                     try {
-                                        val config = XrayConfigRemote(sshClient)
-                                        val cmds = RouterCommands(sshClient)
-                                        config.setRoutingMode(RoutingMode.Auto)
-                                        val test = cmds.testConfig()
-                                        if (test.ok) { cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }; message = "Авто-режим"; refresh() }
-                                        else { message = "Test failed" }
+                                        XrayChanges(sshClient).edit {
+                                            setRoutingMode(RoutingMode.Auto)
+                                        }.requireSuccess()
+                                        refresh()
                                     } catch (e: Exception) { message = e.message }
                                     finally { loading = false }
                                 }
@@ -340,12 +305,10 @@ fun RoutingScreen(sshClient: SshClient?) {
                                 scope.launch {
                                     loading = true
                                     try {
-                                        val config = XrayConfigRemote(sshClient)
-                                        val cmds = RouterCommands(sshClient)
-                                        config.setRoutingMode(RoutingMode.Manual(firstProxy.tag))
-                                        val test = cmds.testConfig()
-                                        if (test.ok) { cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }; message = "Ручной режим: ${firstProxy.tag}"; refresh() }
-                                        else { config.setRoutingMode(RoutingMode.Auto); message = "Test failed" }
+                                        XrayChanges(sshClient).edit {
+                                            setRoutingMode(RoutingMode.Manual(firstProxy.tag))
+                                        }.requireSuccess()
+                                        refresh()
                                     } catch (e: Exception) { message = e.message }
                                     finally { loading = false }
                                 }
@@ -377,10 +340,10 @@ fun RoutingScreen(sshClient: SshClient?) {
                                         scope.launch {
                                             loading = true
                                             try {
-                                                val config = XrayConfigRemote(sshClient)
-                                                val cmds = RouterCommands(sshClient)
-                                                config.setBalancerTags(newTags)
-                                                if (cmds.testConfig().ok) { cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }; refresh() }
+                                                XrayChanges(sshClient).edit {
+                                                    setBalancerTags(newTags)
+                                                }.requireSuccess()
+                                                refresh()
                                             } catch (e: Exception) { message = e.message }
                                             finally { loading = false }
                                         }
@@ -393,11 +356,10 @@ fun RoutingScreen(sshClient: SshClient?) {
                                         scope.launch {
                                             loading = true
                                             try {
-                                                val config = XrayConfigRemote(sshClient)
-                                                val cmds = RouterCommands(sshClient)
-                                                config.setRoutingMode(RoutingMode.Manual(proxy.tag))
-                                                if (cmds.testConfig().ok) { cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }; message = "Выбран: ${proxy.tag}"; refresh() }
-                                                else { config.setRoutingMode(RoutingMode.Auto); message = "Test failed" }
+                                                XrayChanges(sshClient).edit {
+                                                    setRoutingMode(RoutingMode.Manual(proxy.tag))
+                                                }.requireSuccess()
+                                                refresh()
                                             } catch (e: Exception) { message = e.message }
                                             finally { loading = false }
                                         }
@@ -493,11 +455,10 @@ fun RoutingScreen(sshClient: SshClient?) {
                                     scope.launch {
                                         loading = true
                                         try {
-                                            val config = XrayConfigRemote(sshClient)
-                                            val cmds = RouterCommands(sshClient)
-                                            config.applyPreset(routingConfig.preset, newRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
-                                            if (cmds.testConfig().ok) { cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }; refresh() }
-                                            else { message = "Тест конфига провалился" }
+                                            XrayChanges(sshClient).edit(applyMihomo = true) {
+                                                applyPreset(routingConfig.preset, newRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
+                                            }.requireSuccess()
+                                            refresh()
                                         } catch (e: Exception) { message = e.message }
                                         finally { loading = false }
                                     }
@@ -632,7 +593,8 @@ fun RoutingScreen(sshClient: SshClient?) {
                     scope.launch {
                         loading = true
                         try {
-                            val test = RouterCommands(sshClient).testConfig()
+                            val commands = RouterCommands(sshClient)
+                            val test = commands.testCoreConfig(commands.getCoreState().activeCore)
                             message = if (test.ok) "Configuration OK ✓" else "FAILED: ${test.output.takeLast(200)}"
                         } catch (e: Exception) { message = e.message }
                         finally { loading = false }
@@ -640,7 +602,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                 },
                 modifier = Modifier.weight(1f)
             ) {
-                Icon(Icons.Default.FactCheck, null, Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Filled.FactCheck, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("Тест")
             }
@@ -677,14 +639,10 @@ fun RoutingScreen(sshClient: SshClient?) {
                 scope.launch {
                     loading = true
                     try {
-                        val config = XrayConfigRemote(sshClient)
-                        val cmds = RouterCommands(sshClient)
-                        config.applyPreset(routingConfig.preset, newRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
-                        if (cmds.testConfig().ok) {
-                            cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }
-                            message = "Маршрут добавлен: ${route.value}"
-                            refresh()
-                        } else { message = "Config test failed" }
+                        XrayChanges(sshClient).edit(applyMihomo = true) {
+                            applyPreset(routingConfig.preset, newRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
+                        }.requireSuccess()
+                        refresh()
                     } catch (e: Exception) { message = e.message }
                     finally { loading = false }
                 }
@@ -734,14 +692,10 @@ fun RoutingScreen(sshClient: SshClient?) {
                     scope.launch {
                         loading = true
                         try {
-                            val config = XrayConfigRemote(sshClient)
-                            val cmds = RouterCommands(sshClient)
-                            config.applyPreset(routingConfig.preset, newRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
-                            if (cmds.testConfig().ok) {
-                                cmds.restartXkeen().also { (ok, detail) -> check(ok) { detail } }
-                                message = "Маршрут добавлен: ${dev.ip} → ${if (selectedTarget == "proxy") "VPN" else "напрямую"}"
-                                refresh()
-                            } else { message = "Config test failed" }
+                            XrayChanges(sshClient).edit(applyMihomo = true) {
+                                applyPreset(routingConfig.preset, newRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
+                            }.requireSuccess()
+                            refresh()
                         } catch (e: Exception) { message = e.message }
                         finally { loading = false }
                     }

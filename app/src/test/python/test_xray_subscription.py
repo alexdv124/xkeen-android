@@ -83,6 +83,28 @@ class RouterTests(unittest.TestCase):
         for p in reversed(self.patches): p.stop()
         self.temp.cleanup()
 
+    def test_service_priority_and_ambiguous_installation(self):
+        with patch.object(s, 'INIT_DIR', self.root), patch.object(s, 'run') as run, patch.object(s.time, 'sleep'):
+            run.return_value.returncode = 0
+            self.assertFalse(s.restart())
+            for name in ('S05xkeen', 'S99xkeen'):
+                init = self.root/name
+                init.write_text('  name_client = "xray" # active')
+                init.chmod(0o700)
+                self.assertTrue(s.core_active())
+                self.assertTrue(s.restart())
+                run.assert_any_call([str(init), 'restart'], timeout=60)
+                init.write_text('name_client=mihomo')
+                self.assertFalse(s.restart())
+                init.unlink()
+            for name in ('S05xkeen', 'S99xkeen'):
+                (self.root/name).write_text("name_client='xray'")
+                (self.root/name).chmod(0o700)
+            run.reset_mock()
+            self.assertFalse(s.core_active())
+            self.assertFalse(s.restart())
+            run.assert_not_called()
+
     def test_first_install_repairs_balancer_keeps_manual_servers_and_route_conditions(self):
         updates = s.prepare(self.originals, selected(), True)
         self.assertNotIn('04_outbounds.json', updates)
@@ -178,8 +200,10 @@ class RouterTests(unittest.TestCase):
         s.atomic(s.CRON, 'unrelated\n')
         request = s.ROOT/'request.json'; s.save(request, {'url':'https://example.org/sub','topN':2,'dailyTime':'04:00'})
         with patch.object(s,'require_core'), patch.object(s,'download', return_value=LINK), patch.object(s,'measure', return_value=selected()), \
-             patch.object(s,'set_cron', side_effect=lambda _: s.atomic(s.CRON,'new\n')), patch.object(s,'commit',side_effect=s.Failure('invalid')), patch.object(s,'run'):
-            with self.assertRaises(s.Failure): s.worker('configure',request)
+             patch.object(s,'set_cron', side_effect=lambda conf: s.atomic(s.CRON,s.cron_content(s.CRON.read_text(),conf))), patch.object(s,'commit',side_effect=s.Failure('invalid')), patch.object(s,'run') as run:
+            run.return_value.returncode = 0
+            with self.assertRaisesRegex(s.Failure,'invalid'): s.worker('configure',request)
+        self.assertFalse((s.ROOT/'transaction').exists())
         self.assertEqual(s.CRON.read_text(), 'unrelated\n'); self.assertFalse((s.ROOT/'settings.json').exists())
 
     def test_router_worker_updates_without_android(self):
@@ -189,6 +213,17 @@ class RouterTests(unittest.TestCase):
              patch.object(s,'test_config'), patch.object(s,'restart',return_value=True): s.worker('daily')
         self.assertTrue((s.CONFIGS/s.MANAGED).exists()); self.assertEqual(s.status()['last_error'], '')
         self.assertTrue(s.status()['last_update'] > 0)
+
+    def test_snapshot_is_not_overwritten_by_existing_schedule(self):
+        s.save(s.ROOT/'settings.json', dict(enabled=True, topN=1, url='https://example.org/feed'))
+        s.save(s.ROOT/'state.json', dict(managed_hash=s.checksum(b'previous')))
+        with patch.object(s,'require_core'), patch.object(s,'download') as download:
+            for data in (None, b'imported'):
+                if data: s.atomic(s.CONFIGS/s.MANAGED, data)
+                with self.assertRaisesRegex(s.Failure, 'приостановлено'): s.worker('daily')
+                self.assertEqual(s.existing(s.CONFIGS/s.MANAGED), data)
+                self.assertEqual(s.status()['last_error'], s.SNAPSHOT_NOTICE)
+            download.assert_not_called()
 
     def test_lock_rejects_overlap_and_recovers_when_owner_exits(self):
         fd=s.acquire()
@@ -227,6 +262,73 @@ class RouterTests(unittest.TestCase):
         while time.monotonic()<deadline and not (s.ROOT/'finished').exists(): time.sleep(.1)
         self.assertTrue((s.ROOT/'finished').exists()); self.assertFalse(s.status()['running'])
 
+    def test_daily_collision_retried_by_next_check(self):
+        cron = s.cron_content('', {'enabled': True, 'dailyTime': '04:00'})
+        self.assertIn('15,45 * * * *', cron)
+        fd = s.acquire()
+        try: s.main(['daily'])
+        finally: os.close(fd)
+        with patch.object(s, 'worker') as work, patch.object(s.signal, 'signal'):
+            s.main(['check'])
+            work.assert_called_once_with('daily', None)
+            s.main(['check'])
+            self.assertEqual(work.call_args.args[0], 'check')
+
+    def test_failed_geo_does_not_restart_same_config_or_retain_unverified_nodes(self):
+        settings = dict(enabled=True, topN=1, url='https://old.example/feed', dailyTime='04:00')
+        s.save(s.ROOT/'settings.json', settings)
+        with patch.object(s.Probe,'__enter__',lambda p:p), patch.object(s.Probe,'__exit__',lambda *a:None), \
+             patch.object(s.Probe,'health',return_value=10), patch.object(s.Probe,'speed',return_value=(50,10)), \
+             patch.object(s.Probe,'geo',return_value=(False,'failed')), patch.object(s,'require_core'), \
+             patch.object(s,'download',return_value=LINK) as download, patch.object(s,'test_config'), \
+             patch.object(s,'restart',return_value=True) as restart, patch.object(s,'set_cron'):
+            s.worker('daily')
+            before = s.snapshot()
+            s.worker('check'); s.worker('check')
+            self.assertEqual(s.snapshot(), before)
+            self.assertEqual(restart.call_count, 1)
+            self.assertFalse(s.read(s.ROOT/'state.json')['geo_verified'])
+            download.return_value = LINK.replace('example.com', 'new.example')
+            s.worker('daily')
+            self.assertNotIn('example.com', (s.CONFIGS/s.MANAGED).read_text())
+            old = s.read(s.ROOT/'state.json')
+            old['geo_verified'] = True
+            s.save(s.ROOT/'state.json', old)
+            request = s.ROOT/'request'
+            s.save(request, dict(settings, url='https://other.example/feed'))
+            download.return_value = LINK.replace('example.com', 'other.example')
+            s.worker('configure', request)
+            self.assertNotIn('new.example', (s.CONFIGS/s.MANAGED).read_text())
+
+    def test_failure_publishing_metadata_restores_old_subscription(self):
+        s.atomic(s.ROOT/'source.txt', 'old')
+        s.atomic(s.ROOT/'settings.json', '{}')
+        replace = os.replace
+        def faulty(src, dst):
+            if Path(src).name == 'next-settings.json': raise OSError('disk full')
+            return replace(src, dst)
+        with patch.object(s.os, 'replace', side_effect=faulty), patch.object(s,'commit') as commit:
+            with self.assertRaises(OSError):
+                s.publish(self.originals, {s.MANAGED: b'{}'}, {'source.txt':'new', 'settings.json':'new'})
+            commit.assert_not_called()
+        self.assertEqual((s.ROOT/'source.txt').read_text(),'old')
+        self.assertEqual(s.read(s.ROOT/'settings.json'),{})
+        self.assertEqual(s.snapshot(), self.originals)
+
+    def test_recover_after_worker_termination(self):
+        s.atomic(s.ROOT/'source.txt','old')
+        def interrupted(*args):
+            s.atomic(s.CONFIGS/s.MANAGED, b'{}')
+            raise SystemExit()
+        with patch.object(s,'commit',side_effect=interrupted):
+            with self.assertRaises(SystemExit):
+                s.publish(self.originals, {s.MANAGED:b'{}'}, {'source.txt':'new'})
+        with patch.object(s,'core_active',return_value=False):
+            s.recover(); s.recover()
+        self.assertEqual((s.ROOT/'source.txt').read_text(),'old')
+        self.assertEqual(s.snapshot(),self.originals)
+
+
 class MeasurementTests(unittest.TestCase):
     def test_ranking_geo_and_healthy_small_pool_skip_benchmark(self):
         nodes=[node('one.example'),node('two.example')]
@@ -243,6 +345,8 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(result['best'][0],nodes[1]); self.assertEqual(result['geo_nodes'],[nodes[0]])
             previous=dict(result,best=[nodes[1]['key']],last_bench=time.time())
             count=FakeProbe.speed_calls
+            fallback=dict(previous,geo_verified=False)
+            self.assertTrue(s.measure(nodes,1,fallback,check=True)['geo_verified'])
             self.assertIsNone(s.measure(nodes,1,previous,check=True)); self.assertEqual(count,FakeProbe.speed_calls)
 
     def test_no_geo_success_keeps_previous_verified_nodes(self):
@@ -255,7 +359,7 @@ class MeasurementTests(unittest.TestCase):
             def speed(self,n): return 20,10
             def geo(self,n): return False,'403'
         with patch.object(s,'Probe',FakeProbe):
-            result=s.measure([current],1,{'geo_nodes':[old]})
+            result=s.measure([current],1,{'geo_nodes':[old],'geo_verified':True})
         self.assertEqual(result['geo_nodes'],[old]); self.assertFalse(result['geo']['servers'][0]['ok'])
 
 

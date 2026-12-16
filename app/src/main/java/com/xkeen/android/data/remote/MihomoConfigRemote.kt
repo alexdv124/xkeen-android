@@ -46,7 +46,15 @@ class MihomoConfigRemote(private val ssh: SshConnection) {
         }
 
     suspend fun enableSubscription(url: String): Pair<Boolean, String> =
-        updateConfig("Подписка подключена") { raw -> MihomoConfigEditor().enableSubscription(raw, url) }
+        updateConfig("Подписка подключена", checkProvider = true) { raw -> MihomoConfigEditor().enableSubscription(raw, url) }
+
+    suspend fun upgradeSubscription(expectedUrl: String): Pair<Boolean, String> =
+        updateConfig("Подписка обновлена", checkProvider = true) { raw ->
+            val editor = MihomoConfigEditor()
+            require(editor.subscriptionUrl(raw) == expectedUrl) { "Подписка изменилась. Обновите данные" }
+            if (editor.hasGroup(raw, SubscriptionNames.GEO)) editor.directSubscription(raw)
+            else editor.enableSubscription(raw, expectedUrl)
+        }
 
     suspend fun disableSubscription(): Pair<Boolean, String> =
         updateConfig(
@@ -70,6 +78,7 @@ class MihomoConfigRemote(private val ssh: SshConnection) {
         removedNames: Set<String> = emptySet(),
         apply: Boolean = true,
         validate: Boolean = true,
+        checkProvider: Boolean = false,
         allowMissing: Boolean = false,
         transform: suspend (String) -> String
     ): Pair<Boolean, String> = updateMutex.withLock {
@@ -102,11 +111,12 @@ class MihomoConfigRemote(private val ssh: SshConnection) {
                         timeout = 30000
                     )
                     if (test.exitCode != 0) {
+                        if (checkProvider) return@withContext false to "Конфиг подписки Mihomo не прошёл проверку"
                         return@withContext false to "Конфиг Mihomo не прошёл проверку: ${(test.stdout + test.stderr).takeLast(800)}"
                     }
                 }
                 withContext(NonCancellable) {
-                    val (installed, detail) = MihomoConfigTransaction.install(ssh, path, original, staged, backup, controller)
+                    val (installed, detail) = MihomoConfigTransaction.install(ssh, path, original, staged, backup, controller, checkProvider)
                     if (!installed) {
                         if (detail.contains("Прежний конфиг восстановлен")) {
                             selections.forEach { runCatching { api.select(it.name, it.now) } }

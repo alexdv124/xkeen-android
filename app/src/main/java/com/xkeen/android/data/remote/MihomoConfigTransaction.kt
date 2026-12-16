@@ -9,7 +9,7 @@ internal object MihomoConfigTransaction {
     fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     fun command(path: String, original: String?, staged: String, backup: String,
-                controller: MihomoApi.Controller?): String {
+                controller: MihomoApi.Controller?, checkProvider: Boolean = false): String {
         val helpers = requireNotNull(javaClass.getResourceAsStream("/xk-config-lock.sh"))
             .bufferedReader().use { it.readText() }
         val hash = original?.let {
@@ -27,6 +27,13 @@ internal object MihomoConfigTransaction {
                 "${shellQuote("http://${controller.base}/configs?force=true")}); " +
                 "case \"\$code\" in 2??) return 0;; *) return 1;; esac"
         }
+        // Only check the new provider. Recovery must work without a provider in the old config.
+        val verify = if (!checkProvider || controller == null) ":" else {
+            val auth = if (controller.secret.isBlank()) "" else
+                " -H ${shellQuote("Authorization: Bearer ${controller.secret}")}"
+            val url = shellQuote("http://${controller.base}/providers/proxies/${SubscriptionNames.PROVIDER}")
+            "curl -fsS -m 15$auth $url | jq -e '(.proxies | length) > 0' >/dev/null"
+        }
         val compare = if (hash == null) "[ ! -e \"\$cfg\" ]" else
             "[ \"\$(sha256sum \"\$cfg\" | cut -d' ' -f1)\" = '$hash' ]"
         val save = if (original == null) ":" else "cp -p \"\$cfg\" \"\$backup\""
@@ -37,13 +44,14 @@ internal object MihomoConfigTransaction {
             staged=${shellQuote(staged)}
             backup=${shellQuote(backup)}
             xk_reload() { $reload; }
+            xk_verify() { $verify; }
             xk_restore() { $restore && xk_reload; }
             xk_config_lock || { echo XK_BUSY; exit 1; }
             $compare || { echo XK_CONFLICT; exit 1; }
             $save || { echo XK_BACKUP_FAILED; exit 1; }
             # A signal after an uncertain move must restore the previous file too.
             trap 'xk_restore; exit 1' HUP INT TERM
-            if mv "${'$'}staged" "${'$'}cfg" && xk_reload; then
+            if mv "${'$'}staged" "${'$'}cfg" && xk_reload && xk_verify; then
                 trap 'exit 1' HUP INT TERM
                 echo XK_APPLIED
             elif xk_restore; then
@@ -57,8 +65,8 @@ internal object MihomoConfigTransaction {
     }
 
     suspend fun install(ssh: SshConnection, path: String, original: String?, staged: String,
-                        backup: String, controller: MihomoApi.Controller?): Pair<Boolean, String> {
-        val result = ssh.exec(command(path, original, staged, backup, controller), timeout = 90000)
+                        backup: String, controller: MihomoApi.Controller?, checkProvider: Boolean = false): Pair<Boolean, String> {
+        val result = ssh.exec(command(path, original, staged, backup, controller, checkProvider), timeout = 90000)
         val markers = result.stdout.lines().map { it.trim() }
         return when {
             result.exitCode == 0 && "XK_APPLIED" in markers -> true to "Применено"
