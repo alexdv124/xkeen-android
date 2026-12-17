@@ -9,7 +9,7 @@ internal object MihomoConfigTransaction {
     fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     fun command(path: String, original: String?, staged: String, backup: String,
-                controller: MihomoApi.Controller?, checkProvider: Boolean = false): String {
+                controller: MihomoApi.Controller?, checkProvider: Boolean = false, dual: Boolean = false): String {
         val helpers = requireNotNull(javaClass.getResourceAsStream("/xk-config-lock.sh"))
             .bufferedReader().use { it.readText() }
         val hash = original?.let {
@@ -27,12 +27,15 @@ internal object MihomoConfigTransaction {
                 "${shellQuote("http://${controller.base}/configs?force=true")}); " +
                 "case \"\$code\" in 2??) return 0;; *) return 1;; esac"
         }
-        // Only check the new provider. Recovery must work without a provider in the old config.
+        // Verify every configured source. Recovery must work without a provider in the old config.
         val verify = if (!checkProvider || controller == null) ":" else {
             val auth = if (controller.secret.isBlank()) "" else
                 " -H ${shellQuote("Authorization: Bearer ${controller.secret}")}"
-            val url = shellQuote("http://${controller.base}/providers/proxies/${SubscriptionNames.PROVIDER}")
-            "curl -fsS -m 15$auth $url | jq -e '(.proxies | length) > 0' >/dev/null"
+            SubscriptionNames.providers(dual).mapIndexed { index, provider ->
+                val url = shellQuote("http://${controller.base}/providers/proxies/$provider")
+                val prefix = if (dual) " and all(.proxies[]; .name | startswith(\"[${index + 1}] \"))" else ""
+                "curl -fsS -m 15$auth $url | jq -e '(.proxies | length) > 0$prefix' >/dev/null"
+            }.joinToString(" && ")
         }
         val compare = if (hash == null) "[ ! -e \"\$cfg\" ]" else
             "[ \"\$(sha256sum \"\$cfg\" | cut -d' ' -f1)\" = '$hash' ]"
@@ -65,8 +68,8 @@ internal object MihomoConfigTransaction {
     }
 
     suspend fun install(ssh: SshConnection, path: String, original: String?, staged: String,
-                        backup: String, controller: MihomoApi.Controller?, checkProvider: Boolean = false): Pair<Boolean, String> {
-        val result = ssh.exec(command(path, original, staged, backup, controller, checkProvider), timeout = 90000)
+                        backup: String, controller: MihomoApi.Controller?, checkProvider: Boolean = false, dual: Boolean = false): Pair<Boolean, String> {
+        val result = ssh.exec(command(path, original, staged, backup, controller, checkProvider, dual), timeout = 120000)
         val markers = result.stdout.lines().map { it.trim() }
         return when {
             result.exitCode == 0 && "XK_APPLIED" in markers -> true to "Применено"

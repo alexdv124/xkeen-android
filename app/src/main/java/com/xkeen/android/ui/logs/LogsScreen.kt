@@ -14,45 +14,56 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xkeen.android.data.remote.RouterCommands
-import com.xkeen.android.data.remote.SubscriptionNames
+import com.xkeen.android.data.remote.SubscriptionRemote
 import com.xkeen.android.domain.model.ProxyCore
 import com.xkeen.android.data.ssh.SshClient
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 
 @Composable
 fun LogsScreen(sshClient: SshClient?) {
-    val scope = rememberCoroutineScope()
+    var refreshId by remember { mutableIntStateOf(0) }
     var selectedTab by remember { mutableIntStateOf(0) }
     var logText by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var core by remember(sshClient) { mutableStateOf(ProxyCore.UNKNOWN) }
     // Mihomo does not write the Xray logs, so show its live connections instead.
-    val tabs = if (core == ProxyCore.MIHOMO) listOf("Трафик", "Подписка", "Xray error")
+    fun titles(active: ProxyCore) = if (active == ProxyCore.MIHOMO) listOf("Трафик", "Подписка", "Xray error")
         else listOf("Access", "Error", "Подписка")
+    val tabs = titles(core)
 
-    fun refresh() {
-        if (sshClient == null) return
-        loading = true
-        scope.launch {
+    LaunchedEffect(sshClient, selectedTab, refreshId) {
+        if (sshClient != null) {
+            loading = true
+            logText = ""
             try {
                 val cmds = RouterCommands(sshClient)
-                if (core == ProxyCore.UNKNOWN) {
-                    core = runCatching { cmds.getCoreState().activeCore }.getOrDefault(ProxyCore.UNKNOWN)
-                }
-                logText = when (tabs.getOrNull(selectedTab)) {
+                val active = cmds.getCoreState().activeCore
+                check(active != ProxyCore.UNKNOWN) { "Не удалось определить активное ядро" }
+                core = active
+                logText = when (titles(active)[selectedTab]) {
                     "Трафик" -> cmds.getMihomoConnections()
-                    "Подписка" -> cmds.readTail(SubscriptionNames.DIR + "/subscription.log", 300)
-                        .ifBlank { "Подписка не подключена или ещё не обновлялась" }
+                    "Подписка" -> {
+                        val status = SubscriptionRemote(sshClient, core).status()
+                        listOfNotNull(
+                            status.lastError.takeIf { it.isNotBlank() },
+                            if (status.running) "Выполняется обновление" else null,
+                            status.log.takeIf { it.isNotBlank() },
+                            if (core == ProxyCore.XRAY) status.servers.joinToString("\n") {
+                                "${it.name} · ${it.delayMs} мс · ↓ ${it.downMbit} ↑ ${it.upMbit} Мбит/с"
+                            }.takeIf { it.isNotBlank() } else null
+                        ).joinToString("\n").ifBlank { "Подписка не подключена или ещё не обновлялась" }
+                    }
                     "Error", "Xray error" -> cmds.getLog("error", 300)
                     else -> cmds.getLog("access", 300)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                logText = "Error: ${e.message}"
+                logText = "Не удалось загрузить журнал. ${e.message}"
             } finally { loading = false }
         }
     }
 
-    LaunchedEffect(sshClient, selectedTab, core) { refresh() }
 
     if (sshClient == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -79,7 +90,7 @@ fun LogsScreen(sshClient: SshClient?) {
                     )
                 }
             }
-            IconButton(onClick = { refresh() }) {
+            IconButton(enabled = !loading, onClick = { refreshId++ }) {
                 Icon(Icons.Default.Refresh, "Обновить")
             }
         }

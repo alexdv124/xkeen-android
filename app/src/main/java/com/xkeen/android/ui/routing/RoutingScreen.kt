@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.xkeen.android.data.remote.MihomoConfigRemote
 import com.xkeen.android.data.remote.RouterCommands
 import com.xkeen.android.data.remote.XrayChanges
 import com.xkeen.android.data.remote.requireSuccess
@@ -24,45 +25,89 @@ import kotlinx.coroutines.launch
 @Composable
 fun RoutingScreen(sshClient: SshClient?) {
     val scope = rememberCoroutineScope()
-    var routingConfig by remember { mutableStateOf(RoutingConfig()) }
+    var routingConfig by remember(sshClient) { mutableStateOf(RoutingConfig()) }
     var proxies by remember { mutableStateOf<List<ProxyInfo>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
+    var loading by remember(sshClient) { mutableStateOf(true) }
     var message by remember { mutableStateOf<String?>(null) }
     var showCustomRouteDialog by remember { mutableStateOf(false) }
     var deviceToRoute by remember { mutableStateOf<com.xkeen.android.data.remote.NetworkDevice?>(null) }
     var xraySubscription by remember { mutableStateOf(false) }
-    var activeCore by remember { mutableStateOf(ProxyCore.XRAY) }
+    var activeCore by remember(sshClient) { mutableStateOf(ProxyCore.UNKNOWN) }
 
-    fun refresh(success: String? = null) {
+    suspend fun loadRouting() {
         if (sshClient == null) return
-        loading = true; message = success
-        scope.launch {
-            try {
+        val commands = RouterCommands(sshClient)
+        activeCore = ProxyCore.UNKNOWN
+        val core = commands.getCoreState().activeCore
+        when (core) {
+            ProxyCore.MIHOMO -> {
+                proxies = emptyList()
+                xraySubscription = false
+                val base = RoutingConfig(quicBlocked = commands.isQuicRejectEnabled())
+                routingConfig = MihomoConfigRemote(sshClient).routingConfig(base)
+            }
+            ProxyCore.XRAY -> {
                 val config = XrayConfigRemote(sshClient)
-                activeCore = try { RouterCommands(sshClient).getCoreState().activeCore } catch (_: Exception) { ProxyCore.XRAY }
-                xraySubscription = activeCore == ProxyCore.XRAY && config.hasSubscriptionConfig()
+                xraySubscription = config.hasSubscriptionConfig()
                 routingConfig = config.getRoutingConfig()
                 proxies = config.getProxyList()
-            } catch (e: Exception) { message = e.message }
+            }
+            ProxyCore.UNKNOWN -> error("Не удалось определить активное ядро")
+        }
+        activeCore = core
+    }
+
+    fun refresh(success: String? = null) {
+        loading = true
+        message = success
+        scope.launch {
+            try { loadRouting() }
+            catch (e: Exception) { message = e.message }
             finally { loading = false }
         }
     }
 
-    fun applyPresetAndRestart(preset: RoutingPreset) {
-        if (sshClient == null) return
+    fun saveRouting(next: RoutingConfig) {
+        if (sshClient == null || loading || activeCore == ProxyCore.UNKNOWN) return
+        val before = routingConfig
+        if (next == before) return
         loading = true
+        message = null
         scope.launch {
             try {
-                XrayChanges(sshClient).edit(applyMihomo = true) {
-                    applyPreset(preset, routingConfig.customRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
+                val quic = next.quicBlocked.takeIf { it != before.quicBlocked }
+                when (activeCore) {
+                    ProxyCore.MIHOMO -> {
+                        val commands = RouterCommands(sshClient)
+                        check(commands.getCoreState().activeCore == ProxyCore.MIHOMO) { "Активное ядро изменилось. Обновите экран" }
+                        if (quic == null) MihomoConfigRemote(sshClient).editRouting(before, next)
+                        else {
+                            val changed = commands.applyQuicReject(quic)
+                            if (!changed.first) commands.applyQuicReject(before.quicBlocked).requireSuccess()
+                            changed
+                        }
+                    }
+                    ProxyCore.XRAY -> XrayChanges(sshClient).edit(quic = quic) {
+                        applyPreset(next.preset, next.customRoutes, next.quicBlocked, next.youtubeUnblock, next.aqaraEnabled, next.zonaDirect)
+                    }
+                    ProxyCore.UNKNOWN -> error("Не удалось определить активное ядро")
                 }.requireSuccess()
-                refresh("Применён: ${preset.title}")
+                loadRouting()
+                if (before.preset != next.preset) {
+                    check(routingConfig.preset == next.preset) { "Не удалось подтвердить выбранный режим" }
+                    message = "Применён режим «${next.preset.title}»"
+                }
             } catch (e: Exception) { message = e.message }
             finally { loading = false }
         }
     }
 
-    LaunchedEffect(sshClient) { refresh() }
+    LaunchedEffect(sshClient) {
+        loading = true
+        try { loadRouting() }
+        catch (e: Exception) { message = e.message }
+        finally { loading = false }
+    }
 
     if (sshClient == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -94,24 +139,27 @@ fun RoutingScreen(sshClient: SshClient?) {
             title = "Стандартный",
             description = "Российские сайты напрямую, остальное через VPN",
             icon = Icons.Default.SwapHoriz,
-            selected = routingConfig.preset == RoutingPreset.RU_DIRECT,
-            onClick = { applyPresetAndRestart(RoutingPreset.RU_DIRECT) }
+            selected = activeCore != ProxyCore.UNKNOWN && routingConfig.preset == RoutingPreset.RU_DIRECT,
+            enabled = !loading && activeCore != ProxyCore.UNKNOWN,
+            onClick = { saveRouting(routingConfig.copy(preset = RoutingPreset.RU_DIRECT)) }
         )
 
         PresetCard(
             title = "Всё через VPN",
             description = "Весь трафик через прокси-серверы",
             icon = Icons.Default.VpnLock,
-            selected = routingConfig.preset == RoutingPreset.ALL_VPN,
-            onClick = { applyPresetAndRestart(RoutingPreset.ALL_VPN) }
+            selected = activeCore != ProxyCore.UNKNOWN && routingConfig.preset == RoutingPreset.ALL_VPN,
+            enabled = !loading && activeCore != ProxyCore.UNKNOWN,
+            onClick = { saveRouting(routingConfig.copy(preset = RoutingPreset.ALL_VPN)) }
         )
 
         PresetCard(
             title = "Всё напрямую",
             description = "Трафик идёт через провайдера. Правила VPN сохранены и временно отключены",
             icon = Icons.Default.PublicOff,
-            selected = routingConfig.preset == RoutingPreset.ALL_DIRECT,
-            onClick = { applyPresetAndRestart(RoutingPreset.ALL_DIRECT) }
+            selected = activeCore != ProxyCore.UNKNOWN && routingConfig.preset == RoutingPreset.ALL_DIRECT,
+            enabled = !loading && activeCore != ProxyCore.UNKNOWN,
+            onClick = { saveRouting(routingConfig.copy(preset = RoutingPreset.ALL_DIRECT)) }
         )
 
         // === QUIC TOGGLE (iptables ICMP reject) ===
@@ -130,20 +178,9 @@ fun RoutingScreen(sshClient: SshClient?) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(
-                    enabled = !loading,
+                    enabled = !loading && activeCore != ProxyCore.UNKNOWN,
                     checked = routingConfig.quicBlocked,
-                    onCheckedChange = { checked ->
-                        scope.launch {
-                            loading = true
-                            try {
-                                XrayChanges(sshClient).edit(applyMihomo = true, quic = checked) {
-                                    applyPreset(routingConfig.preset, routingConfig.customRoutes, checked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
-                                }.requireSuccess()
-                                refresh()
-                            } catch (e: Exception) { message = e.message }
-                            finally { loading = false }
-                        }
-                    }
+                    onCheckedChange = { saveRouting(routingConfig.copy(quicBlocked = it)) }
                 )
             }
         }
@@ -164,20 +201,9 @@ fun RoutingScreen(sshClient: SshClient?) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(
-                    enabled = !loading,
+                    enabled = !loading && activeCore != ProxyCore.UNKNOWN,
                     checked = routingConfig.youtubeUnblock,
-                    onCheckedChange = { checked ->
-                        scope.launch {
-                            loading = true
-                            try {
-                                XrayChanges(sshClient).edit(applyMihomo = true) {
-                                    applyPreset(routingConfig.preset, routingConfig.customRoutes, routingConfig.quicBlocked, checked, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
-                                }.requireSuccess()
-                                refresh()
-                            } catch (e: Exception) { message = e.message }
-                            finally { loading = false }
-                        }
-                    }
+                    onCheckedChange = { saveRouting(routingConfig.copy(youtubeUnblock = it)) }
                 )
             }
         }
@@ -198,21 +224,9 @@ fun RoutingScreen(sshClient: SshClient?) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(
-                    enabled = !loading,
+                    enabled = !loading && activeCore != ProxyCore.UNKNOWN,
                     checked = routingConfig.aqaraEnabled,
-                    onCheckedChange = { checked ->
-                        scope.launch {
-                            loading = true
-                            try {
-                                val cleaned = routingConfig.customRoutes.filterNot { it.comment.contains("Aqara") }
-                                XrayChanges(sshClient).edit(applyMihomo = true) {
-                                    applyPreset(routingConfig.preset, cleaned, routingConfig.quicBlocked, routingConfig.youtubeUnblock, checked, routingConfig.zonaDirect)
-                                }.requireSuccess()
-                                refresh()
-                            } catch (e: Exception) { message = e.message }
-                            finally { loading = false }
-                        }
-                    }
+                    onCheckedChange = { saveRouting(routingConfig.copy(aqaraEnabled = it)) }
                 )
             }
         }
@@ -236,20 +250,9 @@ fun RoutingScreen(sshClient: SshClient?) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Switch(
-                        enabled = !loading,
+                        enabled = !loading && activeCore != ProxyCore.UNKNOWN,
                         checked = routingConfig.zonaDirect,
-                        onCheckedChange = { checked ->
-                            scope.launch {
-                                loading = true
-                                try {
-                                    XrayChanges(sshClient).edit(applyMihomo = true) {
-                                        applyPreset(routingConfig.preset, routingConfig.customRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, checked)
-                                    }.requireSuccess()
-                                    refresh()
-                                } catch (e: Exception) { message = e.message }
-                                finally { loading = false }
-                            }
-                        }
+                        onCheckedChange = { saveRouting(routingConfig.copy(zonaDirect = it)) }
                     )
                 }
             }
@@ -274,7 +277,7 @@ fun RoutingScreen(sshClient: SshClient?) {
             if (xraySubscription) {
                 Text("Серверами подписки управляет роутер: лучшие по скорости, выбор по задержке. Настройки и проверки — на вкладке «Серверы».")
             }
-            if (activeCore != ProxyCore.MIHOMO && !xraySubscription) {
+            if (activeCore == ProxyCore.XRAY && !xraySubscription) {
             Text("Балансировка", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
             Card(Modifier.fillMaxWidth()) {
@@ -452,16 +455,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                             IconButton(
                                 onClick = {
                                     val newRoutes = routingConfig.customRoutes - route
-                                    scope.launch {
-                                        loading = true
-                                        try {
-                                            XrayChanges(sshClient).edit(applyMihomo = true) {
-                                                applyPreset(routingConfig.preset, newRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
-                                            }.requireSuccess()
-                                            refresh()
-                                        } catch (e: Exception) { message = e.message }
-                                        finally { loading = false }
-                                    }
+                                    saveRouting(routingConfig.copy(customRoutes = newRoutes))
                                 },
                                 enabled = !loading,
                                 modifier = Modifier.size(32.dp)
@@ -564,19 +558,28 @@ fun RoutingScreen(sshClient: SshClient?) {
 
         // === GEOSITE UPDATE ===
         var geoUpdating by remember { mutableStateOf(false) }
-        OutlinedButton(
-            onClick = {
+        var confirmGeo by remember { mutableStateOf(false) }
+        if (confirmGeo) AlertDialog(
+            onDismissRequest = { confirmGeo = false },
+            title = { Text("Обновить геобазы?") },
+            text = { Text("XKeen может перезапустить ядро и ненадолго прервать VPN. Приложение также проверит копии баз Mihomo. Отдельные базы и MMDB сохранятся.") },
+            dismissButton = { TextButton(onClick = { confirmGeo = false }) { Text("Отмена") } },
+            confirmButton = { TextButton(onClick = {
+                confirmGeo = false
+                loading = true
                 geoUpdating = true
                 scope.launch {
                     try {
-                        val (ok, out) = RouterCommands(sshClient).updateGeoFiles()
-                        message = if (ok) "Базы обновлены" else "Ошибка: ${out.takeLast(200)}"
+                        message = RouterCommands(sshClient).updateGeoFiles().second
                     } catch (e: Exception) { message = e.message }
-                    finally { geoUpdating = false }
+                    finally { geoUpdating = false; loading = false }
                 }
-            },
+            }) { Text("Обновить") } }
+        )
+        OutlinedButton(
+            onClick = { confirmGeo = true },
             modifier = Modifier.fillMaxWidth(),
-            enabled = !geoUpdating
+            enabled = !loading && !geoUpdating
         ) {
             if (geoUpdating) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
             else Icon(Icons.Default.SystemUpdate, null, Modifier.size(18.dp))
@@ -589,6 +592,7 @@ fun RoutingScreen(sshClient: SshClient?) {
         // === ACTIONS ===
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
+                enabled = !loading,
                 onClick = {
                     scope.launch {
                         loading = true
@@ -607,6 +611,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                 Text("Тест")
             }
             Button(
+                enabled = !loading,
                 onClick = {
                     scope.launch {
                         loading = true
@@ -636,16 +641,7 @@ fun RoutingScreen(sshClient: SshClient?) {
             onAdd = { route ->
                 showCustomRouteDialog = false
                 val newRoutes = routingConfig.customRoutes + route
-                scope.launch {
-                    loading = true
-                    try {
-                        XrayChanges(sshClient).edit(applyMihomo = true) {
-                            applyPreset(routingConfig.preset, newRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
-                        }.requireSuccess()
-                        refresh()
-                    } catch (e: Exception) { message = e.message }
-                    finally { loading = false }
-                }
+                saveRouting(routingConfig.copy(customRoutes = newRoutes))
             }
         )
     }
@@ -689,16 +685,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                     )
                     deviceToRoute = null
                     val newRoutes = routingConfig.customRoutes + route
-                    scope.launch {
-                        loading = true
-                        try {
-                            XrayChanges(sshClient).edit(applyMihomo = true) {
-                                applyPreset(routingConfig.preset, newRoutes, routingConfig.quicBlocked, routingConfig.youtubeUnblock, routingConfig.aqaraEnabled, routingConfig.zonaDirect)
-                            }.requireSuccess()
-                            refresh()
-                        } catch (e: Exception) { message = e.message }
-                        finally { loading = false }
-                    }
+                    saveRouting(routingConfig.copy(customRoutes = newRoutes))
                 }) { Text("Добавить") }
             },
             dismissButton = { TextButton(onClick = { deviceToRoute = null }) { Text("Отмена") } }
@@ -708,9 +695,10 @@ fun RoutingScreen(sshClient: SshClient?) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PresetCard(title: String, description: String, icon: ImageVector, selected: Boolean, onClick: () -> Unit) {
+fun PresetCard(title: String, description: String, icon: ImageVector, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
     Card(
         onClick = onClick,
+        enabled = enabled,
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
             containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer

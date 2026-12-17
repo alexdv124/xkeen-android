@@ -219,12 +219,10 @@ internal class MihomoConfigBuilder {
 
     fun buildRules(routingRaw: String): List<String> {
         val result = linkedSetOf<String>()
-        val rules = runCatching {
-            XrayJson.parseObject(routingRaw)["routing"]
-                ?.jsonObject
-                ?.get("rules")
-                ?.jsonArray
-        }.getOrNull() ?: return listOf("MATCH,PROXY")
+        if (routingRaw.isBlank()) return MihomoRouting.standard()
+        val rules = XrayJson.parseObject(routingRaw)["routing"]
+            ?.jsonObject?.get("rules")?.jsonArray
+        if (rules.isNullOrEmpty()) return MihomoRouting.standard()
 
         for (ruleElement in rules) {
             val rule = ruleElement.jsonObject
@@ -274,7 +272,8 @@ internal class MihomoConfigBuilder {
             }
         }
 
-        return result.toList().ifEmpty { listOf("MATCH,PROXY") }
+        require(result.isNotEmpty()) { "Нет поддерживаемых правил Xray. Проверьте раздел routing" }
+        return result.toList()
     }
 
     private fun mihomoTarget(rule: JsonObject): String {

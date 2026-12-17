@@ -30,7 +30,7 @@ fun UpdatesCard(sshClient: SshClient, onUpdated: () -> Unit) {
         checking = true
         scope.launch {
             try { info = UpdatesRemote(sshClient).check() }
-            catch (e: Exception) { message = e.message ?: "Не удалось проверить обновления" }
+            catch (e: Exception) { info = null; message = e.message ?: "Не удалось проверить обновления" }
             finally { checking = false }
         }
     }
@@ -52,7 +52,7 @@ fun UpdatesCard(sshClient: SshClient, onUpdated: () -> Unit) {
             val i = info
             if (i != null) {
                 listOf(i.xkeen, i.mihomo).forEach { c ->
-                    VersionRow(c, busy) { confirm = c }
+                    VersionRow(c, busy || !i.autoSupported) { confirm = c }
                 }
                 if (!i.autoSupported && i.xkeen.isInstalled) {
                     Text(
@@ -69,8 +69,13 @@ fun UpdatesCard(sshClient: SshClient, onUpdated: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             }
             message?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState()))
+                Text(it.substringBefore('\n'), style = MaterialTheme.typography.bodySmall)
+                val detail = it.substringAfter('\n', "")
+                if (detail.isNotBlank()) key(detail) {
+                    Text(detail, style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.heightIn(max = 180.dp)
+                            .verticalScroll(rememberScrollState(initial = Int.MAX_VALUE)))
+                }
             }
             OutlinedButton(onClick = { message = null; check() }, enabled = !busy) { Text("Проверить обновления") }
         }
@@ -83,7 +88,7 @@ fun UpdatesCard(sshClient: SshClient, onUpdated: () -> Unit) {
             text = {
                 Text(
                     "${c.installed} → ${c.latest}\n\nПеред обновлением приложение сохранит резервную копию конфигов. " +
-                        "Обновление выполняет сам xkeen; интернет через VPN может пропасть на минуту."
+                        "При обновлении XKeen доступ через VPN может ненадолго прерваться."
                 )
             },
             confirmButton = {
@@ -115,8 +120,8 @@ private fun VersionRow(c: ComponentVersion, busy: Boolean, onUpdate: () -> Unit)
             Text(c.title, fontWeight = FontWeight.Medium)
             Text(
                 when {
-                    !c.isInstalled -> "не установлен"
-                    c.latest.isBlank() -> "${c.installed} · последняя версия неизвестна (нет связи с GitHub)"
+                    !c.isInstalled -> "Не удалось определить установленную версию"
+                    c.latest.isBlank() -> "${c.installed} · последняя версия неизвестна"
                     c.updateAvailable -> "${c.installed} → доступна ${c.latest}"
                     else -> "${c.installed} · последняя версия"
                 },

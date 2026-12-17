@@ -31,6 +31,7 @@ class XraySubscriptionRemote(private val ssh: SshConnection) {
         val base = SubscriptionStatus(
             enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull == true,
             url = obj["url"]?.jsonPrimitive?.content.orEmpty(),
+            secondUrl = obj["secondUrl"]?.jsonPrimitive?.content.orEmpty(),
             settings = SubscriptionSettings(settings?.get("topN")?.jsonPrimitive?.intOrNull ?: 10,
                 settings?.get("dailyTime")?.jsonPrimitive?.content ?: "04:00"),
             scriptInstalled = obj["scriptInstalled"]?.jsonPrimitive?.booleanOrNull == true,
@@ -40,16 +41,16 @@ class XraySubscriptionRemote(private val ssh: SshConnection) {
         return SubscriptionRemote(ssh).parseStatusJson(raw, base)
     }
 
-    suspend fun enable(url: String, settings: SubscriptionSettings): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+    suspend fun enable(url: String, settings: SubscriptionSettings, secondUrl: String = ""): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         runCatching {
-            require(isValidSubscriptionUrl(url)) { "Нужна HTTP(S)-ссылка подписки" }
+            subscriptionUrls(url, secondUrl)
             check(RouterCommands(ssh).getCoreState().activeCore == com.xkeen.android.domain.model.ProxyCore.XRAY) {
                 "Для подключения подписки Xray должен быть активен"
             }
             install()
             val request = "$DIR/request-${UUID.randomUUID()}.json"
             val content = buildJsonObject {
-                put("url", url.trim()); put("topN", settings.topN); put("dailyTime", settings.dailyTime.trim())
+                put("url", url.trim()); put("secondUrl", secondUrl.trim()); put("topN", settings.topN); put("dailyTime", settings.dailyTime.trim())
             }.toString()
             ssh.writeFileB64(request, content)
             checked("chmod 600 '$request'")
@@ -60,7 +61,7 @@ class XraySubscriptionRemote(private val ssh: SshConnection) {
     suspend fun updateSettings(settings: SubscriptionSettings): Pair<Boolean, String> {
         val current = status()
         require(current.url.isNotBlank()) { "Сначала подключите подписку" }
-        return enable(current.url, settings)
+        return enable(current.url, settings, current.secondUrl)
     }
 
     suspend fun start(mode: String): Pair<Boolean, String> = withContext(Dispatchers.IO) { launch(mode) }

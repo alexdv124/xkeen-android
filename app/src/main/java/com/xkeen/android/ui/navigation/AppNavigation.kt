@@ -30,13 +30,13 @@ fun AppNavHost(
             DashboardScreen(sshClient = sshClient)
         }
         composable(Screen.Proxies.route) {
-            ProxiesScreen(sshClient = sshClient)
+            key(sshClient) { ProxiesScreen(sshClient = sshClient) }
         }
         composable(Screen.Routing.route) {
-            RoutingScreen(sshClient = sshClient)
+            key(sshClient) { RoutingScreen(sshClient = sshClient) }
         }
         composable(Screen.Logs.route) {
-            LogsScreen(sshClient = sshClient)
+            key(sshClient) { LogsScreen(sshClient = sshClient) }
         }
     }
 }

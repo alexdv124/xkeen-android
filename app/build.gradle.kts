@@ -32,8 +32,8 @@ android {
         applicationId = "com.xkeen.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = "1.9.1"
+        versionCode = 35
+        versionName = "1.11.13"
     }
 
     signingConfigs {
@@ -54,6 +54,14 @@ android {
     }
 
     buildTypes {
+        // Opt-in test installation alongside a signed release. Never change the release ID.
+        if (providers.gradleProperty("xkeenPreview").orNull == "true") {
+            getByName("debug") {
+                applicationIdSuffix = ".preview"
+                versionNameSuffix = "-preview"
+            }
+            sourceSets.getByName("debug").res.srcDir("src/preview/res")
+        }
         release {
             if (releaseKeystore != null) {
                 signingConfig = signingConfigs.getByName("release")
@@ -118,6 +126,7 @@ dependencies {
 
     // SSH
     implementation("com.github.mwiede:jsch:0.2.21")
+    implementation("commons-codec:commons-codec:1.15")
 
     // JSON
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")

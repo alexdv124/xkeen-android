@@ -26,6 +26,16 @@ internal object XkeenService {
             }' "${'$'}init")
     """.trimIndent() + "\n"
 
+    val readAutostart = resolve + """
+        awk '
+            /^[[:space:]]*start_auto[[:space:]]*=/ {
+                sub(/^[^=]*=[[:space:]]*/, "")
+                sub(/[[:space:]]*(#.*)?$/, "")
+                gsub(/["\047]/, "")
+                print
+            }' "${'$'}init"
+    """.trimIndent()
+
     val configuredCore = resolve + "echo \"\$configured\""
     val requireXray = resolve + "[ \"\$configured\" = xray ]"
     val start = resolve + "fd_out=true \"\$init\" start on 2>&1"

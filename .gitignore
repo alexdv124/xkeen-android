@@ -19,3 +19,7 @@
 
 __pycache__/
 *.pyc
+
+/mac/build/
+/mac/.kotlin/
+/.kotlin/

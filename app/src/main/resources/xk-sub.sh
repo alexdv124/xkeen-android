@@ -2,6 +2,7 @@
 # XKeen Android: subscription maintenance for Mihomo.
 # Managed by the XKeen Android app; edits are overwritten on the next install.
 #
+#   xk-sub.sh initial measure after config reload, reusing fresh provider downloads
 #   xk-sub.sh daily   refresh the subscription now and pick the best servers again
 #   xk-sub.sh check   cheap health check (cron, every 30 min): re-pick only when needed
 #   xk-sub.sh bench   pick the best servers now
@@ -85,22 +86,22 @@ api() { # method path [json-body] [max-time]
     _m="$1"; _p="$2"; _d="$3"; _t="${4:-15}"
     if [ -n "$_d" ]; then
         if [ -n "$SECRET" ]; then
-            curl -sS -m "$_t" -X "$_m" -H "Authorization: Bearer $SECRET" -H 'Content-Type: application/json' --data "$_d" "http://$CTRL$_p"
+            curl -q --noproxy '*' -sS -m "$_t" -X "$_m" -H "Authorization: Bearer $SECRET" -H 'Content-Type: application/json' --data "$_d" "http://$CTRL$_p"
         else
-            curl -sS -m "$_t" -X "$_m" -H 'Content-Type: application/json' --data "$_d" "http://$CTRL$_p"
+            curl -q --noproxy '*' -sS -m "$_t" -X "$_m" -H 'Content-Type: application/json' --data "$_d" "http://$CTRL$_p"
         fi
     else
         if [ -n "$SECRET" ]; then
-            curl -sS -m "$_t" -X "$_m" -H "Authorization: Bearer $SECRET" "http://$CTRL$_p"
+            curl -q --noproxy '*' -sS -m "$_t" -X "$_m" -H "Authorization: Bearer $SECRET" "http://$CTRL$_p"
         else
-            curl -sS -m "$_t" -X "$_m" "http://$CTRL$_p"
+            curl -q --noproxy '*' -sS -m "$_t" -X "$_m" "http://$CTRL$_p"
         fi
     fi
 }
 
 api_code() { # method path [json-body] [max-time] -> prints HTTP status only
     _m="$1"; _p="$2"; _d="$3"; _t="${4:-15}"
-    set -- -sS -o /dev/null -w '%{http_code}' -m "$_t" -X "$_m"
+    set -- -q --noproxy '*' -sS -o /dev/null -w '%{http_code}' -m "$_t" -X "$_m"
     [ -n "$SECRET" ] && set -- "$@" -H "Authorization: Bearer $SECRET"
     [ -n "$_d" ] && set -- "$@" -H 'Content-Type: application/json' --data "$_d"
     curl "$@" "http://$CTRL$_p"
@@ -108,15 +109,36 @@ api_code() { # method path [json-body] [max-time] -> prints HTTP status only
 
 mihomo_up() { [ -n "$(api GET /version "" 5 2>/dev/null)" ]; }
 
-provider_file() {
-    p="$(yq -r ".[\"proxy-providers\"][\"$PROVIDER\"].path // \"\"" "$CFG" 2>/dev/null)"
-    [ -z "$p" ] || [ "$p" = "null" ] && p="./providers/$PROVIDER.yaml"
+cache_path() {
+    p="$(yq -r ".[\"proxy-providers\"][\"$1\"].path // \"\"" "$CFG" 2>/dev/null)"
+    [ -z "$p" ] || [ "$p" = "null" ] && p="./providers/$1.yaml"
     case "$p" in /*) echo "$p" ;; *) echo "$CFG_DIR/${p#./}" ;; esac
 }
 
+provider_file() {
+    first="$(cache_path xk-sub)"
+    if yq -e '.["proxy-groups"][] | select(.name == "SUB-ALL") | .use[] | select(. == "xk-sub-2")' "$CFG" >/dev/null 2>&1; then
+        echo "$first|$(cache_path xk-sub-2)"
+    else
+        echo "$first"
+    fi
+}
+
 provider_hash() {
-    f="$(provider_file)"
-    [ -f "$f" ] && sha256sum "$f" | cut -d' ' -f1
+    if [ "$PROVIDERS" = xk-sub ]; then
+        [ -f "$SOURCE_FILE" ] && sha256sum "$SOURCE_FILE" | cut -d' ' -f1
+    else
+        for provider in $PROVIDERS; do
+            f="$(cache_path "$provider")"
+            if [ -f "$f" ]; then sha256sum "$f"; else echo missing; fi
+        done | sha256sum | cut -d' ' -f1
+    fi
+}
+
+provider_nodes() {
+    for provider in $PROVIDERS; do
+        api GET "/providers/proxies/$provider" "" 20 | jq -c 'select(.proxies | type == "array")'
+    done | jq -sc '{proxies: [.[].proxies[]]}'
 }
 
 state_get() { [ -f "$STATE" ] && sed -n "s/^$1=//p" "$STATE" | tail -n1; }
@@ -146,10 +168,20 @@ json_name() { jq -cn --arg n "$1" '{name:$n}'; }
 # Maps provider proxy names to server:port when the cached subscription can be read,
 # so that several names pointing at one server are measured and chosen only once.
 server_map() {
-    f="$(provider_file)"
+    if [ "$PROVIDERS" = xk-sub ]; then
+        server_map_one xk-sub
+    else
+        server_map_one xk-sub | awk -F '\t' '{print "[1] " $1 "\t1:" $2}'
+        server_map_one xk-sub-2 | awk -F '\t' '{print "[2] " $1 "\t2:" $2}'
+    fi
+}
+
+server_map_one() {
+    f="$(cache_path "$1")"
     [ -f "$f" ] || return 0
     if yq -e '.proxies' "$f" >/dev/null 2>&1; then
-        yq -r '.proxies[] | [.name, (.server + ":" + (.port|tostring))] | @tsv' "$f" 2>/dev/null
+        # Only deduplicate nodes whose endpoint is known. Missing fields would all map to ":".
+        yq -r '.proxies[] | select(.server != null and .server != "" and .port != null and .port != "") | [.name, (.server + ":" + (.port|tostring))] | @tsv' "$f" 2>/dev/null
         return 0
     fi
     # base64 list of share links (vless://, trojan://, ...)
@@ -220,25 +252,62 @@ set_group_filter() ( # subshell: config lock traps must not replace the benchmar
     esac
 )
 
-bench() {
-    mihomo_up || die "mihomo API is not reachable on $CTRL"
-    log "bench: health check"
-    api GET "/providers/proxies/$PROVIDER/healthcheck" "" 90 >/dev/null 2>&1
-    list="$(api GET "/providers/proxies/$PROVIDER" "" 20)" || die "provider $PROVIDER not found"
-    total="$(printf '%s' "$list" | jq '.proxies | length' 2>/dev/null)"
-    [ -n "$total" ] && [ "$total" -gt 0 ] 2>/dev/null || die "subscription has no servers"
+# A provider reload can replace all nodes while an older health check is still
+# in flight. A 204 from the controller alone does not prove the new list was tested.
+health_candidates() (
+    output="$1"; error_key="$2"
+    for wait_seconds in 0 10 30; do
+        if [ "$wait_seconds" -gt 0 ]; then
+            log "health: retry in $wait_seconds s"
+            sleep "$wait_seconds" || exit 1
+        fi
+        [ "$SOURCE_FILE" = "$(provider_file)" ] || { log "health: subscription changed"; exit 1; }
+        total=0; missing=0; failed=0
+        : > "$output" || exit 1
+        for source in $PROVIDERS; do
+            code="$(api_code GET "/providers/proxies/$source/healthcheck" "" 90 2>/dev/null)"
+            case "$code" in 2??) ;; *) failed=1; log "health: $source API HTTP $code"; continue ;; esac
+            data="$(api GET "/providers/proxies/$source" "" 20)" || { failed=1; continue; }
+            stats="$(printf '%s' "$data" | jq -er '
+                .proxies | select(type == "array" and length > 0) |
+                [length, (map(select((.history[-1].delay | type) != "number")) | length)] | @tsv
+            ' 2>/dev/null)" || { failed=1; continue; }
+            set -- $stats
+            [ "$#" = 2 ] || { failed=1; continue; }
+            total=$((total + $1))
+            missing=$((missing + $2))
+            printf '%s' "$data" | jq -r '.proxies[]
+                | select((.history[-1].delay | type) == "number" and .history[-1].delay > 0)
+                | [.history[-1].delay, .name] | @tsv' >> "$output" || exit 1
+        done
+        good="$(wc -l < "$output" | tr -d ' ')"
+        log "health: total=$total alive=$good pending=$missing api_error=$failed"
+        if [ "$failed" -ne 0 ] || [ "$total" -eq 0 ]; then
+            reason="Не удалось получить результаты проверки от Mihomo"
+        elif [ "$missing" -gt 0 ]; then
+            reason="Mihomo ещё не завершил проверку серверов ($missing из $total без результата)"
+        elif [ "$good" -eq 0 ]; then
+            reason="Ни один из $total серверов не прошёл проверку доступности"
+        else
+            [ "$SOURCE_FILE" = "$(provider_file)" ] || exit 1
+            sort -n "$output" > "$output.sorted" && mv "$output.sorted" "$output" || exit 1
+            log "bench: $total servers, $good alive"
+            exit 0
+        fi
+    done
+    log "health: $reason"
+    state_set "$error_key" "$reason. Повторите проверку позже."
+    exit 1
+)
 
+bench() {
+    cand="/tmp/xk-sub.cand.$$"
+    if ! health_candidates "$cand" last_error; then
+        rm -f "$cand" "$cand.sorted"
+        return 1
+    fi
     servers="/tmp/xk-sub.servers.$$"
     server_map > "$servers" 2>/dev/null
-
-    cand="/tmp/xk-sub.cand.$$"
-    printf '%s' "$list" | jq -r '.proxies[]
-        | select((.history | length) > 0 and (.history | last | .delay) > 0)
-        | [(.history | last | .delay), .name] | @tsv' | sort -n > "$cand"
-    alive="$(wc -l < "$cand" | tr -d ' ')"
-    log "bench: $total servers, $alive alive"
-    [ "$alive" -gt 0 ] || { rm -f "$cand" "$servers"; die "no alive servers in the subscription"; }
-
     res="/tmp/xk-sub.res.$$"; : > "$res"
     seen="/tmp/xk-sub.seen.$$"; : > "$seen"
     tested=0
@@ -262,7 +331,7 @@ bench() {
         printf '%s\t%s\t%s\t%s\n' "$name" "$delay" "$down_m" "$up_m" >> "$res"
         log "bench: $name delay=${delay}ms down=${down_m} up=${up_m} Mbit/s"
     done < "$cand"
-    rm -f "$cand" "$servers" "$seen"
+    rm -f "$servers" "$seen"
 
     # score = download + 2 * upload (upload stalls hurt calls and file sending most);
     # servers below MIN_DOWN_MBIT are dropped. A slow upload that hits UP_TIME is capped at
@@ -275,17 +344,19 @@ bench() {
 
     if [ "$good" -lt 1 ]; then
         log "bench: no server reached ${MIN_DOWN_MBIT} Mbit/s, keeping the previous selection"
-        write_result "$res" ""
-        rm -f "$res" "$ranked"
-        state_set last_bench "$(date +%s)"
-        state_set last_error "no fast servers"
+        rm -f "$res" "$ranked" "$cand"
+        state_set last_error "Ни один сервер не достиг порога $MIN_DOWN_MBIT Мбит/с. Выбор серверов не изменён."
         return 1
     fi
 
     chosen="$(head -n "$TOP_N" "$ranked" | cut -f1)"
     filter="$(printf '%s\n' "$chosen" | names_filter)"
 
-    set_filter "$filter" || die "cannot apply benchmark selection"
+    if ! set_filter "$filter"; then
+        rm -f "$res" "$ranked" "$cand"
+        state_set last_error "Не удалось применить отбор серверов"
+        return 1
+    fi
     write_result "$ranked" "$chosen"
     api_code PUT "/proxies/$BENCH_GROUP" "$(json_name "$(printf '%s\n' "$chosen" | head -n1)")" 10 >/dev/null
     state_set last_bench "$(date +%s)"
@@ -293,7 +364,11 @@ bench() {
     state_set last_error ""
     log "bench: chose $(printf '%s\n' "$chosen" | wc -l | tr -d ' ') servers"
     rm -f "$res" "$ranked"
-    geo
+    # Applying the speed filter can reload the core and reset all histories again.
+    geo "$cand"
+    geo_status=$?
+    rm -f "$cand"
+    return "$geo_status"
 }
 
 geo_ok() { # checks the server currently selected in the bench group; prints the failure
@@ -313,11 +388,18 @@ geo() {
     mihomo_up || { log "geo: mihomo is not reachable"; return 1; }
     has_group "$GEO_GROUP" || { log "geo: $GEO_GROUP is not in the config yet (re-save the subscription settings in the app)"; return 0; }
     alive="/tmp/xk-geo.alive.$$"; order="/tmp/xk-geo.order.$$"; rows="/tmp/xk-geo.rows.$$"
+    if [ -n "$1" ]; then
+        cut -f2- "$1" > "$alive"
+    else
+        if ! health_candidates "$alive.check" geo_error; then
+            rm -f "$alive.check" "$alive.check.sorted"
+            return 1
+        fi
+        cut -f2- "$alive.check" > "$alive"
+        rm -f "$alive.check"
+    fi
     servers="/tmp/xk-geo.servers.$$"; seen="/tmp/xk-geo.seen.$$"; : > "$seen"
     server_map > "$servers" 2>/dev/null
-    api GET "/providers/proxies/$PROVIDER" "" 20 | jq -r '.proxies[]
-        | select((.history | length) > 0 and (.history | last | .delay) > 0)
-        | [(.history | last | .delay), .name] | @tsv' | sort -n | cut -f2- > "$alive"
     { [ -s "$RESULT" ] && jq -r '.servers | sort_by(-(.down + 2 * .up)) | .[].name' "$RESULT" 2>/dev/null
       cat "$alive"; } | awk '!seen[$0]++' > "$order"
     : > "$rows"; found=0; tested=0
@@ -340,14 +422,16 @@ geo() {
             printf '%s\t0\t%s\n' "$name" "$why" >> "$rows"; log "geo: blocked $name ($why)"
         fi
     done < "$order"
-    jq -R -s --arg ts "$(date +%s)" '{ ts: ($ts | tonumber), servers: (split("\n") | map(select(length > 0)
-        | split("\t") | { name: .[0], ok: (.[1] == "1"), reason: (.[2] // "") })) }' "$rows" > "$GEO_RESULT.tmp" \
-        && mv "$GEO_RESULT.tmp" "$GEO_RESULT"
     if [ "$found" -gt 0 ]; then
         set_group_filter "$GEO_GROUP" "$(awk -F '\t' '$2 == "1" { print $1 }' "$rows" | names_filter)" || die "cannot apply geo selection"
+        jq -R -s --arg ts "$(date +%s)" '{ ts: ($ts | tonumber), servers: (split("\n") | map(select(length > 0)
+            | split("\t") | { name: .[0], ok: (.[1] == "1"), reason: (.[2] // "") })) }' "$rows" > "$GEO_RESULT.tmp" \
+            && mv "$GEO_RESULT.tmp" "$GEO_RESULT" || die "cannot save geo results"
+        state_set geo_error ""
         state_set last_geo "$(date +%s)"
         log "geo: $found servers accepted by all services"
     else
+        state_set geo_error "Ни один сервер не прошёл проверку геоблокировок. Выбор не изменён."
         log "geo: no server passed the checks, keeping the previous $GEO_GROUP selection"
     fi
     rm -f "$alive" "$order" "$rows" "$servers" "$seen"
@@ -356,9 +440,9 @@ geo() {
 geo_alive() {
     members="$(api GET "/proxies/$GEO_GROUP" "" 10 | jq -r '.all[]?' 2>/dev/null)"
     [ -z "$members" ] && { echo 0; return; }
-    api GET "/providers/proxies/$PROVIDER" "" 20 | jq --arg m "$members" '
+    provider_nodes | jq --arg m "$members" '
         ($m | split("\n")) as $names
-        | [.proxies[] | select(.name as $n | $names | index($n) != null) | select(.alive == true)] | length' 2>/dev/null || echo 0
+        | [.proxies[] | select(.name as $n | $names | index($n) != null) | select((.history[-1].delay // 0) > 0)] | length' 2>/dev/null || echo 0
 }
 
 write_result() { # file-with-rows chosen-names
@@ -377,10 +461,10 @@ write_result() { # file-with-rows chosen-names
 best_alive() {
     members="$(api GET "/proxies/$BEST_GROUP" "" 10 | jq -r '.all[]?' 2>/dev/null)"
     [ -z "$members" ] && { echo 0; return; }
-    api GET "/providers/proxies/$PROVIDER" "" 20 | jq --arg m "$members" '
+    provider_nodes | jq --arg m "$members" '
         ($m | split("\n")) as $names
         | [.proxies[] | select(.name as $n | $names | index($n) != null)
-          | select(.alive == true)] | length' 2>/dev/null || echo 0
+          | select((.history[-1].delay // 0) > 0)] | length' 2>/dev/null || echo 0
 }
 
 # A controller 503 can wrap a different HTTP status, or even a TLS/DNS error.
@@ -415,6 +499,21 @@ refresh_once() {
 }
 
 refresh_provider() {
+    # The config transaction already loaded and verified all providers. A second
+    # PUT can discard in-flight probes. Refresh old caches on reactivation.
+    if [ "$1" = initial ]; then
+        cached="$(cache_path "$PROVIDER")"
+        modified="$(stat -c %Y "$cached" 2>/dev/null || date -r "$cached" +%s 2>/dev/null)"
+        case "$modified" in
+            ""|*[!0-9]*) ;;
+            *)
+                age=$(( $(date +%s) - modified ))
+                if [ -s "$cached" ] && [ "$age" -ge 0 ] && [ "$age" -le 120 ]; then
+                    log "using freshly loaded $PROVIDER"
+                    return 0
+                fi ;;
+        esac
+    fi
     for pause in 0 30 60 120; do
         if [ "$pause" -gt 0 ]; then
             log "retrying subscription in $pause seconds"
@@ -432,7 +531,7 @@ refresh_provider() {
         log "subscription refresh failed (HTTP $code), $reason"
         case "$status" in 000|408|429|5??) ;; *) break ;; esac
     done
-    state_set refresh_error "Не удалось обновить подписку (API HTTP $code): $reason. Используется кэш"
+    [ "$PROVIDERS" = "xk-sub xk-sub-2" ] || state_set refresh_error "Не удалось обновить подписку (API HTTP $code): $reason. Используется кэш"
     return 1
 }
 
@@ -441,9 +540,26 @@ cmd_daily() {
     lock daily
     mihomo_up || die "mihomo is not running"
     rm -f "$XK_DIR/daily.pending"
-    refresh_provider || return 1
+    if [ "$PROVIDERS" = "xk-sub xk-sub-2" ]; then
+        refreshed=0; errors=""; slot=0
+        for PROVIDER in $PROVIDERS; do
+            slot=$((slot+1))
+            reason="обновление прервано"
+            if refresh_provider "$1"; then refreshed=1
+            else
+                [ "$SOURCE_FILE" = "$(provider_file)" ] || return 1
+                errors="$errors №$slot ($reason)"
+            fi
+        done
+        PROVIDER=xk-sub
+        if [ -n "$errors" ]; then errors="Не обновлена подписка$errors. Используются доступные данные"; fi
+        state_set refresh_error "$errors"
+        [ "$refreshed" = 1 ] || return 1
+    else
+        refresh_provider "$1" || return 1
+        state_set refresh_error ""
+    fi
     state_set last_update "$(date +%s)"
-    state_set refresh_error ""
     bench
 }
 
@@ -489,7 +605,7 @@ cmd_status() {
         --argjson running "$running" \
         --arg last_update "$(state_get last_update)" \
         --arg last_bench "$(state_get last_bench)" \
-        --arg last_error "$(state_get refresh_error; state_get last_error)" \
+        --arg last_error "$(state_get refresh_error; state_get last_error; state_get geo_error)" \
         --arg log "$(tail -n 15 "$LOG" 2>/dev/null)" \
         --slurpfile result "$( [ -s "$RESULT" ] && echo "$RESULT" || echo /dev/null )" \
         --slurpfile geo "$( [ -s "$GEO_RESULT" ] && echo "$GEO_RESULT" || echo /dev/null )" \
@@ -500,18 +616,20 @@ cmd_status() {
 mkdir -p "$XK_DIR"
 # Results, timestamps and filters belong to the actual provider, not to the router.
 SOURCE_FILE="$(provider_file)"
-case "${SOURCE_FILE##*/}" in
-    xk-sub-*.yaml)
+PROVIDERS=xk-sub
+case "$SOURCE_FILE" in *'|'*) PROVIDERS="xk-sub xk-sub-2" ;; esac
+case "$SOURCE_FILE" in
+    *'|'*|*/xk-sub-*.yaml)
         key="$(printf '%s' "$SOURCE_FILE" | sha256sum | cut -c1-24)"
         [ -n "$key" ] || die "cannot identify provider"
         STATE="$XK_DIR/state-$key"; RESULT="$XK_DIR/bench-$key.json"
         GEO_RESULT="$XK_DIR/geo-$key.json"; LOG="$XK_DIR/subscription-$key.log" ;;
 esac
 case "$1" in
-    daily) cmd_daily ;;
+    initial|daily) cmd_daily "$1" ;;
     check) if [ -f "$XK_DIR/daily.pending" ]; then cmd_daily; else cmd_check; fi ;;
     bench) lock; bench ;;
     geo) has_provider || exit 0; lock; geo ;;
     status) cmd_status ;;
-    *) echo "usage: $0 daily|check|bench|geo|status" >&2; exit 2 ;;
+    *) echo "usage: $0 initial|daily|check|bench|geo|status" >&2; exit 2 ;;
 esac

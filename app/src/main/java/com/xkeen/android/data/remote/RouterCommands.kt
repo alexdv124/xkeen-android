@@ -27,6 +27,12 @@ object Paths {
     const val OBSERVATORY = "$CONFIGS_DIR/07_observatory.json"
 }
 
+internal fun dnsAnswers(output: String): List<String> {
+    val answers = output.lineSequence().dropWhile { !it.trimStart().startsWith("Name:", true) }
+    val address = Regex("""^\s*Address(?:\s+\d+)?:\s+([0-9a-fA-F:.]+)(?:\s|$)""")
+    return answers.mapNotNull { address.find(it)?.groupValues?.get(1) }.distinct().toList()
+}
+
 class RouterCommands(private val ssh: SshConnection) {
 
     private companion object {
@@ -71,7 +77,7 @@ class RouterCommands(private val ssh: SshConnection) {
             .trim()
     }
 
-    private suspend fun waitForCore(target: ProxyCore, attempts: Int = 10): CoreState {
+    internal suspend fun waitForCore(target: ProxyCore, attempts: Int = 10): CoreState {
         var latest = getCoreState(withConfigTests = false)
         repeat(attempts) {
             val running = when (target) {
@@ -156,7 +162,7 @@ class RouterCommands(private val ssh: SshConnection) {
     }
 
     suspend fun getCoreState(withConfigTests: Boolean = false): CoreState {
-        val statusText = ssh.exec("xkeen -status 2>&1 || true").stdout.trim()
+        val statusText = cleanTerminalOutput(ssh.exec("xkeen -status 2>&1 || true").stdout)
         val configuredCore = selectedService()
 
         val xrayInstalled = ssh.exec("command -v xray 2>/dev/null || true").stdout.trim().isNotEmpty()
@@ -266,7 +272,10 @@ class RouterCommands(private val ssh: SshConnection) {
         // Non-interactive install of the latest release when xkeen supports it.
         val auto = ssh.exec("grep -q 'get_auto_arg' /opt/sbin/xkeen 2>/dev/null && echo yes").stdout.trim() == "yes"
         val command = if (auto) "xkeen -um auto </dev/null 2>&1" else "printf '1\\n' | xkeen -um 2>&1"
-        val out = cleanTerminalOutput(ssh.exec(command, timeout = 600000).stdout)
+        val install = ssh.exec(command, timeout = 600000)
+        val out = cleanTerminalOutput(install.stdout + install.stderr)
+        if (install.exitCode != 0) return CoreSwitchResult(false,
+            "Установка Mihomo не подтверждена (код ${install.exitCode})", backupId, detail = out.takeLast(800))
         delay(1000)
         val state = getCoreState(withConfigTests = false)
         return if (state.mihomoInstalled) {
@@ -498,11 +507,27 @@ class RouterCommands(private val ssh: SshConnection) {
         )
     }
 
-    suspend fun restartXkeen(): Pair<Boolean, String> {
-        val target = getCoreState().activeCore
-        return if (target == ProxyCore.MIHOMO) MihomoConfigRemote(ssh).applyRoutingFromXray()
-        else restartProxy(target)
+    suspend fun autostart(): Boolean? {
+        val result = ssh.exec(XkeenService.readAutostart)
+        if (result.exitCode != 0) return null
+        return when (result.stdout.trim()) {
+            "on" -> true
+            "off" -> false
+            else -> null
+        }
     }
+
+    suspend fun setAutostart(enabled: Boolean) {
+        val current = checkNotNull(autostart()) { "Не удалось прочитать автозапуск XKeen" }
+        if (current == enabled) return
+        val result = ssh.exec("xkeen -auto " + if (enabled) "on" else "off")
+        val actual = autostart()
+        check(result.exitCode == 0 && actual == enabled) {
+            "Не удалось подтвердить автозапуск. Обновите статус"
+        }
+    }
+
+    suspend fun restartXkeen(): Pair<Boolean, String> = restartProxy()
 
     suspend fun restartProxy(): Pair<Boolean, String> = restartProxy(getCoreState().activeCore)
 
@@ -616,41 +641,36 @@ fi
             if (test.ok) "Configuration OK" else test.output.lines().lastOrNull { it.isNotBlank() } ?: "Error"
         ))
 
-        // 3. Proxy health — count from config, not logs
-        val proxyTags = try {
-            val raw = ssh.readFile(Paths.OUTBOUNDS)
-            val arr = XrayJson.parseObject(raw)["outbounds"]?.jsonArray
-            arr?.mapNotNull { it.jsonObject["tag"]?.jsonPrimitive?.content }
-                ?.filter { it.startsWith("proxy-") } ?: emptyList()
-        } catch (_: Exception) { emptyList() }
-
-        val obs = try { getObservatoryState() } catch (_: Exception) { ObservatoryState() }
-        if (coreState.activeCore == ProxyCore.XRAY && proxyTags.isNotEmpty()) {
-            val totalProxies = proxyTags.size
-            val failedCount = obs.failedProxies.size
-            checks.add(DiagnosticCheck(
-                "Прокси-серверы",
-                when {
-                    failedCount == 0 -> DiagStatus.OK
-                    failedCount < totalProxies -> DiagStatus.WARN
-                    else -> DiagStatus.FAIL
-                },
-                when {
-                    failedCount == 0 -> "Все $totalProxies работают: ${proxyTags.joinToString(", ")}"
-                    else -> "$failedCount из $totalProxies с ошибками: ${obs.failedProxies.joinToString(", ")}"
-                }
-            ))
+        if (coreState.activeCore == ProxyCore.XRAY) {
+            val tags = runCatching {
+                XrayJson.parseObject(ssh.readFile(Paths.OUTBOUNDS))["outbounds"]?.jsonArray
+                    ?.mapNotNull { it.jsonObject["tag"]?.jsonPrimitive?.content }
+                    ?.filter { it.startsWith("proxy-") }.orEmpty()
+            }.getOrDefault(emptyList())
+            val obs = runCatching { getObservatoryState() }.getOrDefault(ObservatoryState())
+            val failed = tags.count { it in obs.failedProxies }
+            val used = tags.count { (obs.usage[it] ?: 0) > 0 && it !in obs.failedProxies }
+            checks.add(DiagnosticCheck("Прокси-серверы", when {
+                tags.isEmpty() -> DiagStatus.WARN
+                failed == tags.size -> DiagStatus.FAIL
+                used == tags.size -> DiagStatus.OK
+                else -> DiagStatus.WARN
+            }, "Серверов ${tags.size}, с трафиком $used, с ошибками $failed"))
         } else if (coreState.activeCore == ProxyCore.MIHOMO) {
-            checks.add(DiagnosticCheck(
-                "Прокси-серверы",
-                DiagStatus.WARN,
-                "Проверка серверов выполняется самим Mihomo"
-            ))
+            val delays = runCatching { MihomoApi(ssh).getProxies().values
+                .filterNot { it.isGroup || it.type.lowercase() in setOf("direct", "reject", "compatible", "pass") }
+                .mapNotNull { it.delayMs } }.getOrDefault(emptyList())
+            val ok = delays.count { it > 0 }
+            checks.add(DiagnosticCheck("Последние проверки Mihomo", when {
+                delays.isEmpty() -> DiagStatus.WARN
+                ok == 0 -> DiagStatus.FAIL
+                ok < delays.size -> DiagStatus.WARN
+                else -> DiagStatus.OK
+            }, if (delays.isEmpty()) "Пока нет результатов" else "Ответили $ok из ${delays.size} проверенных серверов"))
         }
 
-        // 4. DNS check
-        val dns = ssh.exec("nslookup google.com 2>&1 | head -5").stdout
-        val dnsOk = dns.contains("Address") && !dns.contains("SERVFAIL") && !dns.contains("NXDOMAIN")
+        val dns = ssh.exec("nslookup google.com 2>&1")
+        val dnsOk = dns.exitCode == 0 && dnsAnswers(dns.stdout).isNotEmpty()
         checks.add(DiagnosticCheck(
             "DNS резолвинг",
             if (dnsOk) DiagStatus.OK else DiagStatus.FAIL,
@@ -659,8 +679,7 @@ fi
 
         // 5. DNS hijacking check
         val igDns = ssh.exec("nslookup scontent-arn2-1.cdninstagram.com 2>&1").stdout
-        val igIpMatch = Regex("""Address \d+: (\d+\.\d+\.\d+\.\d+)""").findAll(igDns)
-        val igIps = igIpMatch.map { it.groupValues[1] }.filter { !it.startsWith("127.") }.toList()
+        val igIps = dnsAnswers(igDns).filter { '.' in it && !it.startsWith("127.") }
         val hijacked = igIps.any { ip ->
             // Known Russian ISP hijack ranges
             ip.startsWith("188.186.") || ip.startsWith("95.167.") || ip.startsWith("212.188.")
@@ -683,14 +702,26 @@ fi
             if (pingOk) "8.8.8.8 доступен" else "Нет связи"
         ))
 
-        // 7. Geosite files
-        val datFiles = ssh.exec("ls /opt/etc/xray/dat/*.dat 2>/dev/null | wc -l").stdout.trim()
-        val datCount = datFiles.toIntOrNull() ?: 0
-        checks.add(DiagnosticCheck(
-            "Geosite/GeoIP базы",
-            if (datCount >= 4) DiagStatus.OK else DiagStatus.WARN,
-            "$datCount файлов в /opt/etc/xray/dat/"
-        ))
+        val geo = runCatching {
+            when (coreState.activeCore) {
+                ProxyCore.MIHOMO -> {
+                    val path = coreState.mihomoConfigPath
+                    val files = ssh.exec(MihomoGeo.geoCommand(path, ssh.readFile(path), false), 30000)
+                    check(files.exitCode == 0 && files.stdout.isNotBlank())
+                    val detail = files.stdout.trim()
+                    DiagnosticCheck("Геобазы Mihomo", if ("отсутствует" in detail || "отдельная" in detail)
+                        DiagStatus.WARN else DiagStatus.OK, detail)
+                }
+                ProxyCore.XRAY -> {
+                    val result = ssh.exec("cd /opt/etc/xray/dat && for f in *.dat; do [ ! -s \"\$f\" ] || echo \"\$f\"; done")
+                    val files = result.stdout.lines().filter { it.endsWith(".dat") }
+                    val ok = result.exitCode == 0 && listOf("geoip", "geosite").all { kind -> files.any { it.startsWith(kind) } }
+                    DiagnosticCheck("Геобазы Xray", if (ok) DiagStatus.OK else DiagStatus.WARN, files.joinToString().ifEmpty { "Нет данных" })
+                }
+                else -> error("Ядро не определено")
+            }
+        }.getOrElse { DiagnosticCheck("Геобазы", DiagStatus.WARN, "Не удалось прочитать базы активного ядра") }
+        checks.add(geo)
 
         return DiagnosticReport(checks)
     }
@@ -717,9 +748,18 @@ fi
     // ========== Geosite update ==========
 
     suspend fun updateGeoFiles(): Pair<Boolean, String> {
-        val out = ssh.exec("xkeen -ug 2>&1", timeout = 120000).stdout
-        val ok = !out.contains("error", ignoreCase = true) || out.contains("updated", ignoreCase = true)
-        return Pair(ok, out)
+        val state = getCoreState()
+        return when (state.activeCore) {
+            ProxyCore.MIHOMO -> {
+                val path = state.mihomoConfigPath
+                if (path.isBlank()) return false to "Конфиг Mihomo не найден"
+                val command = MihomoGeo.geoCommand(path, ssh.readFile(path), true)
+                MihomoGeo.result(ssh.exec(command, timeout = 180000))
+            }
+            ProxyCore.XRAY -> if (MihomoGeo.xkeenUpdated(ssh.exec("xkeen -ug 2>&1", timeout = 180000)))
+                true to "Базы XKeen обновлены" else false to "Не удалось подтвердить обновление баз XKeen"
+            ProxyCore.UNKNOWN -> false to "Не удалось определить активное ядро"
+        }
     }
 
     // ========== Backup / Restore ==========
@@ -839,6 +879,7 @@ fi
     suspend fun copyFrom(source: RouterCommands): String {
         val configs = source.readAllConfigs()
         val core = getCoreState().activeCore
+        check(core != ProxyCore.UNKNOWN) { "Не удалось определить активное ядро на целевом роутере" }
         val safety = backupConfigs()
         try {
             XrayChanges(ssh).restore(configs, core) {}

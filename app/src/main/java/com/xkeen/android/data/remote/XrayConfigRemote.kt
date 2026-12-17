@@ -10,6 +10,7 @@ import com.xkeen.android.domain.model.RoutingConfig
 import com.xkeen.android.domain.model.RoutingMode
 import com.xkeen.android.domain.model.RoutingPreset
 import com.xkeen.android.domain.model.SetupState
+import com.xkeen.android.domain.model.ProxyCore
 import kotlinx.serialization.json.*
 
 class XrayConfigRemote(private val ssh: SshConnection) {
@@ -615,7 +616,9 @@ class XrayConfigRemote(private val ssh: SshConnection) {
     /**
      * Check if router needs initial configuration.
      */
-    suspend fun checkSetupState(): SetupState {
+    suspend fun checkSetupState(activeCore: ProxyCore): SetupState? {
+        // This wizard writes Xray JSON. An empty Xray config says nothing about Mihomo.
+        if (activeCore != ProxyCore.XRAY) return null
         val xkeenExists = ssh.exec("which xkeen 2>/dev/null").stdout.trim().isNotEmpty()
         val configDir = ssh.exec("ls ${Paths.CONFIGS_DIR}/*.json 2>/dev/null").stdout.trim()
         val configsExist = configDir.isNotEmpty()
@@ -867,7 +870,7 @@ class XrayConfigRemote(private val ssh: SshConnection) {
     ): Pair<Boolean, String> {
         val config = readConfig(Paths.ROUTING).toMutableMap()
         val routing = config["routing"]?.jsonObject?.toMutableMap()
-            ?: return Pair(false, "No routing section")
+            ?: return Pair(false, "В конфигурации Xray отсутствует раздел routing. Настройки не изменены")
 
         require(routing["rules"]?.jsonArray.orEmpty().none { it.jsonObject.hasCombinedConditions() }) {
             "Есть составные правила Xray. Пресет не применён, чтобы сохранить их условия."

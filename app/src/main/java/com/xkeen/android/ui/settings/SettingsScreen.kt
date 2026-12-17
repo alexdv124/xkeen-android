@@ -33,9 +33,11 @@ fun SettingsScreen(
     onSelect: (RouterProfile) -> Unit,
     onSave: (RouterProfile) -> Unit,
     onDelete: (RouterProfile) -> Unit,
+    clientFactory: (RouterProfile) -> SshClient = { SshClient(it) },
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    var usb by remember { mutableStateOf(false) }
     var showDialog by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<RouterProfile?>(null) }
     var showBackups by remember { mutableStateOf(false) }
@@ -44,7 +46,7 @@ fun SettingsScreen(
     var message by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().safeDrawingPadding()) {
         // Header
         Row(
             Modifier.fillMaxWidth().padding(16.dp),
@@ -83,7 +85,7 @@ fun SettingsScreen(
             }
 
             items(profiles) { profile ->
-                val isActive = profile.id == activeProfileId
+                val isActive = activeSshClient != null && profile.id == activeProfileId
                 Card(
                     onClick = { onSelect(profile) },
                     modifier = Modifier.fillMaxWidth(),
@@ -105,7 +107,7 @@ fun SettingsScreen(
                         }
                         if (isActive) {
                             Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.primary) {
-                                Text("ACTIVE", Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                Text("На связи", Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                     color = MaterialTheme.colorScheme.onPrimary,
                                     style = MaterialTheme.typography.labelSmall)
                             }
@@ -124,6 +126,20 @@ fun SettingsScreen(
                     fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 4.dp))
             }
 
+            item {
+                Card(onClick = { usb = true }, modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Usb, null, Modifier.size(24.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Подготовить флешку на роутере", fontWeight = FontWeight.Medium)
+                            Text("Hopper DSL NC-3611 и Hopper 4G+ NC-2312",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
             // Proxy core
             item {
                 Card(
@@ -220,6 +236,8 @@ fun SettingsScreen(
         }
     }
 
+    if (usb) UsbWizard(profiles.firstOrNull { it.id == activeProfileId }?.host.orEmpty()) { usb = false }
+
     // === DIALOGS ===
 
     if (showDialog) {
@@ -266,8 +284,8 @@ fun SettingsScreen(
                 showCopyDialog = false
                 loading = true
                 scope.launch {
-                    val sshFrom = SshClient(from)
-                    val sshTo = SshClient(to)
+                    val sshFrom = clientFactory(from)
+                    val sshTo = clientFactory(to)
                     try {
                         val cmdsFrom = RouterCommands(sshFrom)
                         val cmdsTo = RouterCommands(sshTo)
@@ -311,6 +329,7 @@ fun CoreManagementDialog(
         }
     }
 
+    var confirmImport by remember { mutableStateOf(false) }
     fun runCoreAction(action: suspend (RouterCommands) -> String) {
         loading = true
         scope.launch {
@@ -394,14 +413,20 @@ fun CoreManagementDialog(
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Установить Mihomo") }
                         OutlinedButton(
-                            onClick = {
-                                runCoreAction { cmds ->
-                                    cmds.generateMihomoConfigFromXray().toUiMessage()
-                                }
-                            },
+                            onClick = { confirmImport = true },
                             enabled = !loading,
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Собрать конфиг Mihomo") }
+                        if (confirmImport) AlertDialog(
+                            onDismissRequest = { confirmImport = false },
+                            title = { Text("Импортировать серверы из Xray?") },
+                            text = { Text("Серверы с совпадающими именами будут заменены. Существующие маршруты и подписки Mihomo сохранятся.") },
+                            confirmButton = { TextButton(onClick = {
+                                confirmImport = false
+                                runCoreAction { it.generateMihomoConfigFromXray().toUiMessage() }
+                            }) { Text("Импортировать") } },
+                            dismissButton = { TextButton(onClick = { confirmImport = false }) { Text("Отмена") } }
+                        )
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -626,7 +651,7 @@ fun RouterProfileDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (profile == null) stringResource(R.string.add_router) else stringResource(R.string.edit_router)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = alias, onValueChange = { alias = it },
                     label = { Text(stringResource(R.string.router_alias)) },

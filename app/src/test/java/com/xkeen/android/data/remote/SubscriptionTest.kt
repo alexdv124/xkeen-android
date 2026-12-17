@@ -10,6 +10,35 @@ private const val SUB_URL = "https://sub.example.com/api/sub/abc123?client=mihom
 class SubscriptionEditorTest {
     private val editor = MihomoConfigEditor()
 
+    @Test fun stockXkeenKeepsProcessModeWhenAddingSubscription() {
+        val raw = """
+            find-process-mode: off # stock XKeen
+            listeners:
+              - {name: tproxy, type: tproxy, port: 1181, udp: true}
+              - {name: redir, type: redir, port: 1182}
+            external-controller: 127.0.0.1:9090
+        """.trimIndent()
+        val link = "$SUB_URL#6M:12345"
+        val enabled = editor.enableSubscription(raw, link)
+        assertEquals(link, editor.subscriptionUrl(enabled))
+        val config = parseYaml(enabled)
+        assertEquals("off", config["find-process-mode"])
+        assertEquals(entries(parseYaml(raw), "listeners"), entries(config, "listeners").take(2))
+        assertEquals(false, entries(config, "listeners").last()["udp"])
+        assertEquals("MATCH,PROXY", (config["rules"] as List<*>).last())
+        val dual = editor.enableSubscription(enabled, link, "https://example.org/second")
+        assertEquals("off", parseYaml(dual)["find-process-mode"])
+        assertEquals("off", parseYaml(editor.replaceRules(dual, listOf("MATCH,DIRECT")))["find-process-mode"])
+    }
+
+    @Test fun otherProcessModesStayIntact() {
+        for (mode in listOf("strict", "always", "'off'")) {
+            val updated = editor.enableSubscription("find-process-mode: $mode", SUB_URL)
+            assertEquals(mode.removeSurrounding("'"), parseYaml(updated)["find-process-mode"])
+        }
+        assertFalse(parseYaml(editor.enableSubscription(MIHOMO_CONFIG, SUB_URL)).containsKey("find-process-mode"))
+    }
+
     @Test fun migrationPreservesOtherProviderSettings() {
         val raw = editor.enableSubscription(MIHOMO_CONFIG, SUB_URL)
         val old = raw.replace("proxy: DIRECT", "header: {Accept: [text/plain]}")

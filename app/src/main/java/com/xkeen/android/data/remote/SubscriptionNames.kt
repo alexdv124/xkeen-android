@@ -3,6 +3,8 @@ package com.xkeen.android.data.remote
 /** Names shared by the app, the Mihomo config and the router-side script `xk-sub.sh`. */
 object SubscriptionNames {
     const val PROVIDER = "xk-sub"
+    const val SECOND = "xk-sub-2"
+    fun providers(dual: Boolean) = if (dual) listOf(PROVIDER, SECOND) else listOf(PROVIDER)
     const val PROVIDER_PATH = "./providers/xk-sub.yaml"
     const val BEST = "SUB-BEST"
     const val ALL = "SUB-ALL"
@@ -37,5 +39,13 @@ object SubscriptionNames {
 internal fun isValidSubscriptionUrl(url: String): Boolean {
     val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
     return uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrBlank() &&
+        uri.userInfo == null && (uri.port == -1 || uri.port in 1..65535) &&
         url.none { it.isWhitespace() || it.code < 0x20 }
+}
+
+internal fun subscriptionUrls(url: String, secondUrl: String = ""): List<String> {
+    val urls = listOf(url.trim()) + listOf(secondUrl.trim()).filter { it.isNotEmpty() }
+    require(urls.all(::isValidSubscriptionUrl)) { "Нужна HTTP(S)-ссылка для каждой подписки" }
+    require(urls.distinctBy { it.substringBefore('#') }.size == urls.size) { "Эта подписка уже добавлена" }
+    return urls
 }

@@ -1,6 +1,8 @@
 package com.xkeen.android.data.remote
 
 import com.xkeen.android.data.ssh.SshConnection
+import com.xkeen.android.domain.model.RoutingConfig
+import com.xkeen.android.domain.model.RoutingPreset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -11,12 +13,19 @@ import java.util.UUID
 
 class MihomoConfigRemote(private val ssh: SshConnection) {
     suspend fun writeFromXrayConfig(): Pair<Boolean, String> {
-        val generated = MihomoConfigBuilder().fromXray(ssh.readFile(Paths.OUTBOUNDS), ssh.readFile(Paths.ROUTING))
+        val outbounds = ssh.readFile(Paths.OUTBOUNDS)
         val state = RouterCommands(ssh).getCoreState()
         ssh.exec("mkdir -p ${Paths.MIHOMO_DIR} /opt/var/log/mihomo")
         return updateConfig("Конфиг Mihomo собран", apply = state.mihomoRunning,
             validate = state.mihomoInstalled, allowMissing = true) { existing ->
-            if (existing.isBlank()) generated else MihomoConfigEditor().carrySubscription(existing, generated)
+            val editor = MihomoConfigEditor()
+            val needRules = existing.isBlank() || editor.needsStandard(existing)
+            val routing = if (needRules) ssh.readFile(Paths.ROUTING) else "{}"
+            val generated = MihomoConfigBuilder().fromXray(outbounds, routing)
+            val merged = if (existing.isBlank()) generated else editor.rebuild(existing, generated)
+            if (needRules && "GEOIP," in merged && MihomoGeo.prepare(ssh, editor.geoMode(merged), Paths.MIHOMO_CONFIG)) {
+                editor.useDat(merged)
+            } else merged
         }
     }
 
@@ -45,15 +54,19 @@ class MihomoConfigRemote(private val ssh: SshConnection) {
             MihomoConfigEditor().removeProxies(raw, names)
         }
 
-    suspend fun enableSubscription(url: String): Pair<Boolean, String> =
-        updateConfig("Подписка подключена", checkProvider = true) { raw -> MihomoConfigEditor().enableSubscription(raw, url) }
+    suspend fun enableSubscription(url: String, secondUrl: String = ""): Pair<Boolean, String> =
+        updateConfig("Подписка подключена", checkProvider = true) { raw ->
+            val editor = MihomoConfigEditor()
+            val dat = editor.needsStandard(raw) && MihomoGeo.prepare(ssh, editor.geoMode(raw))
+            editor.enableSubscription(raw, url, secondUrl, dat)
+        }
 
     suspend fun upgradeSubscription(expectedUrl: String): Pair<Boolean, String> =
         updateConfig("Подписка обновлена", checkProvider = true) { raw ->
             val editor = MihomoConfigEditor()
             require(editor.subscriptionUrl(raw) == expectedUrl) { "Подписка изменилась. Обновите данные" }
             if (editor.hasGroup(raw, SubscriptionNames.GEO)) editor.directSubscription(raw)
-            else editor.enableSubscription(raw, expectedUrl)
+            else editor.enableSubscription(raw, expectedUrl, editor.secondSubscriptionUrl(raw).orEmpty())
         }
 
     suspend fun disableSubscription(): Pair<Boolean, String> =
@@ -66,6 +79,25 @@ class MihomoConfigRemote(private val ssh: SshConnection) {
         val path = RouterCommands(ssh).findMihomoConfigPath()
         if (path.isBlank()) null else MihomoConfigEditor().subscriptionUrl(ssh.readFile(path))
     }
+
+    suspend fun routingConfig(base: RoutingConfig): RoutingConfig = withContext(Dispatchers.IO) {
+        val path = RouterCommands(ssh).findMihomoConfigPath()
+        require(path.isNotBlank()) { "Конфиг Mihomo не найден" }
+        MihomoConfigEditor().routingConfig(ssh.readFile(path), base)
+    }
+
+    suspend fun setZonaDirect(enabled: Boolean): Pair<Boolean, String> =
+        updateConfig("Маршрут Zona обновлён") { raw ->
+            MihomoConfigEditor().setZonaDirect(raw, enabled)
+        }
+
+    suspend fun editRouting(before: RoutingConfig, next: RoutingConfig): Pair<Boolean, String> =
+        updateConfig("Маршрутизация Mihomo обновлена") { raw ->
+            val editor = MihomoConfigEditor()
+            val useDat = next.preset == RoutingPreset.RU_DIRECT && before.preset != next.preset &&
+                MihomoGeo.prepare(ssh, editor.geoMode(raw))
+            editor.editRouting(raw, before, next, useDat)
+        }
 
     suspend fun applyRoutingFromXray(): Pair<Boolean, String> =
         updateConfig("Маршрутизация Mihomo применена") { raw ->
@@ -116,7 +148,8 @@ class MihomoConfigRemote(private val ssh: SshConnection) {
                     }
                 }
                 withContext(NonCancellable) {
-                    val (installed, detail) = MihomoConfigTransaction.install(ssh, path, original, staged, backup, controller, checkProvider)
+                    val (installed, detail) = MihomoConfigTransaction.install(ssh, path, original, staged, backup, controller, checkProvider,
+                        checkProvider && MihomoConfigEditor().secondSubscriptionUrl(updated) != null)
                     if (!installed) {
                         if (detail.contains("Прежний конфиг восстановлен")) {
                             selections.forEach { runCatching { api.select(it.name, it.now) } }

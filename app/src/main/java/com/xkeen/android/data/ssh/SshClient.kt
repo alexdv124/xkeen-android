@@ -16,7 +16,10 @@ import java.util.Base64
 import java.util.UUID
 import java.security.MessageDigest
 
-class SshClient(private val profile: RouterProfile) : SshConnection {
+class SshClient(
+    private val profile: RouterProfile,
+    private val hostKeys: com.jcraft.jsch.HostKeyRepository? = null
+) : SshConnection {
     @Volatile private var session: Session? = null
     @Volatile private var closed = false
     private val mutex = Mutex()
@@ -29,19 +32,24 @@ class SshClient(private val profile: RouterProfile) : SshConnection {
                 s.sendKeepAliveMsg()
                 return
             } catch (_: Exception) {
+                runCatching { s.disconnect() }
                 session = null
             }
         }
 
         val jsch = JSch()
+        if (hostKeys != null) jsch.setHostKeyRepository(hostKeys)
         val newSession = jsch.getSession(profile.username, profile.host, profile.port).apply {
+            if (isRouterLanIp(profile.host)) setSocketFactory(RouterSocketFactory(10000))
             setPassword(profile.password)
-            setConfig("StrictHostKeyChecking", "no")
+            setConfig("StrictHostKeyChecking", if (hostKeys == null) "no" else "yes")
             setConfig("PreferredAuthentications", "password,keyboard-interactive")
             setServerAliveInterval(30000)
             connect(10000)
         }
+        if (closed) { newSession.disconnect(); error("SSH-соединение закрыто") }
         session = newSession
+        if (closed) { close(); error("SSH-соединение закрыто") }
     }
 
     /** Opens an exec channel; a session the router silently dropped is replaced once. */
@@ -61,30 +69,31 @@ class SshClient(private val profile: RouterProfile) : SshConnection {
         withContext(Dispatchers.IO) {
             if (closed) throw IllegalStateException("SSH-соединение закрыто")
             val channel = openExecChannel()
-            channel.setCommand(cmd)
-            channel.inputStream = null
+            try {
+                channel.setCommand(cmd)
+                channel.inputStream = null
 
-            val stdout = ByteArrayOutputStream()
-            val stderr = ByteArrayOutputStream()
-            channel.outputStream = stdout
-            channel.setErrStream(stderr)
+                val stdout = ByteArrayOutputStream()
+                val stderr = ByteArrayOutputStream()
+                channel.outputStream = stdout
+                channel.setErrStream(stderr)
 
-            channel.connect(timeout)
+                channel.connect(timeout)
 
-            val startTime = System.currentTimeMillis()
-            while (!channel.isClosed && System.currentTimeMillis() - startTime < timeout) {
-                delay(100)
-            }
+                val startTime = System.currentTimeMillis()
+                while (!channel.isClosed && System.currentTimeMillis() - startTime < timeout) {
+                    delay(100)
+                }
 
-            val out = stdout.toString(Charsets.UTF_8.name())
-            val err = stderr.toString(Charsets.UTF_8.name())
-            // Capture the exit status before disconnecting. JSch returns -1 until the
-            // channel has actually closed, so a command that timed out (loop exited on
-            // the deadline, not on close) reports -1 = "unknown" rather than a fake 0.
-            val code = if (channel.isClosed) channel.exitStatus else -1
-            channel.disconnect()
+                val out = stdout.toString(Charsets.UTF_8.name())
+                val err = stderr.toString(Charsets.UTF_8.name())
+                // Capture the exit status before disconnecting. JSch returns -1 until the
+                // channel has actually closed, so a command that timed out (loop exited on
+                // the deadline, not on close) reports -1 = "unknown" rather than a fake 0.
+                val code = if (channel.isClosed) channel.exitStatus else -1
 
-            SshResult(out, err, code)
+                SshResult(out, err, code)
+            } finally { channel.disconnect() }
         }
     }
 

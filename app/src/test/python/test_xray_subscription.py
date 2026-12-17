@@ -184,6 +184,59 @@ class RouterTests(unittest.TestCase):
         self.assertFalse(s.read(s.ROOT/'settings.json')['enabled']); self.assertEqual(s.snapshot(), self.originals)
         self.assertFalse(cron.call_args.args[0]['enabled'])
 
+    def test_dual_configure_daily_fallback_offline_bench_and_promote(self):
+        first, second = 'https://one.test/a', 'https://two.test/b'
+        data = {first: LINK, second: LINK + '\n' + LINK.replace('example.com', 'second.test')}
+        req = s.ROOT/'req'
+        s.save(req, {'url':first, 'secondUrl':second, 'topN':2, 'dailyTime':'04:10'})
+        def measure(nodes, *args, **kwargs):
+            result = selected()
+            result.update(best=nodes, geo_nodes=nodes, geo_key=nodes[0]['key'])
+            return result
+        with patch.object(s,'require_core'), patch.object(s,'measure',side_effect=measure) as m, \
+             patch.object(s,'test_config'), patch.object(s,'set_cron'), patch.object(s,'restart',return_value=True):
+            with patch.object(s,'download',side_effect=data.__getitem__):
+                s.worker('configure', req)
+            self.assertEqual(s.status()['secondUrl'], second)
+            self.assertEqual([n['name'] for n in m.call_args.args[0]], ['[1] First', '[2] First'])
+            self.assertEqual(s.status()['count'], 2)
+            with patch.object(s,'download',side_effect=[s.Failure('private'), data[second]]):
+                s.worker('daily')
+            self.assertIn('№1', s.status()['last_error'])
+            self.assertNotIn('private', s.status()['last_error'])
+            with patch.object(s,'download') as download:
+                s.worker('bench')
+                s.worker('geo')
+                download.assert_not_called()
+                self.assertEqual(len(m.call_args.args[0]), 2)
+            s.save(req, {'url':second,'topN':1,'dailyTime':'04:10'})
+            with patch.object(s,'download',return_value=data[second]):
+                s.worker('configure', req)
+            self.assertEqual(s.status()['secondUrl'], '')
+            self.assertEqual((s.ROOT/'source.txt').read_text(), data[second])
+            self.assertEqual((s.ROOT/'source2.txt').read_text(), '')
+            self.assertEqual(m.call_args.args[0][0]['name'], 'First')
+
+    def test_dual_never_commits_unavailable_new_url_or_total_outage(self):
+        pair = {'url':'https://a.test', 'secondUrl':'https://b.test','dailyTime':'04:00','enabled':True,'topN':1}
+        s.save(s.ROOT/'settings.json', pair)
+        for cache in s.CACHE_FILES: s.atomic(s.ROOT/cache, LINK)
+        req = s.ROOT/'req'
+        s.save(req, dict(pair, secondUrl='https://new.test'))
+        with patch.object(s,'require_core'), patch.object(s,'publish') as publish:
+            with patch.object(s,'download',side_effect=[LINK, '']):
+                with self.assertRaises(s.Failure): s.worker('configure',req)
+            with patch.object(s,'download',side_effect=s.Failure('offline')):
+                with self.assertRaises(s.Failure): s.worker('daily')
+            publish.assert_not_called()
+        self.assertEqual(s.read(s.ROOT/'settings.json'), pair)
+
+    def test_dual_validation(self):
+        pair = {'url':'https://a.test', 'secondUrl':'https://b.test','dailyTime':'04:00'}
+        for change in (dict(secondUrl='https://a.test#token'),dict(secondUrl='https://u@b.test'),
+                       dict(secondUrl='ftp://b.test'),dict(thirdUrl='https://c.test')):
+            with self.assertRaises(s.Failure): s.validate_settings(dict(pair, **change))
+
     def test_bad_download_does_not_apply_empty_config(self):
         request = s.ROOT/'request.json'; s.save(request, {'url':'https://example.org/sub','topN':2,'dailyTime':'04:00'})
         with patch.object(s,'require_core'), patch.object(s,'download', return_value=''), patch.object(s,'commit') as commit:

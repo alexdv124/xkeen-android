@@ -28,8 +28,15 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun DashboardScreen(sshClient: SshClient?) {
+    key(sshClient) { DashboardContent(sshClient) }
+}
+
+@Composable
+private fun DashboardContent(sshClient: SshClient?) {
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf<RouterStatus?>(null) }
+    var autostart by remember { mutableStateOf<Boolean?>(null) }
+    var changingBoot by remember { mutableStateOf(false) }
     var externalIp by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -46,12 +53,16 @@ fun DashboardScreen(sshClient: SshClient?) {
     var mihomoMembers by remember { mutableStateOf<List<MihomoNode>>(emptyList()) }
 
     fun refresh() {
-        if (sshClient == null) return
+        if (sshClient == null || loading || changingBoot) return
         loading = true; error = null
+        autostart = null
+        setupState = null
+        externalIp = ""
         scope.launch {
             try {
                 val cmds = RouterCommands(sshClient)
                 val s = cmds.getStatus()
+                autostart = runCatching { cmds.autostart() }.getOrNull()
                 if (s.activeCore == ProxyCore.MIHOMO) {
                     // The Xray observatory logs are stale under Mihomo; ask Mihomo itself.
                     status = s.copy(observatory = ObservatoryState())
@@ -73,9 +84,10 @@ fun DashboardScreen(sshClient: SshClient?) {
                     mihomoChain = emptyList(); mihomoMembers = emptyList()
                 }
                 try { externalIp = cmds.getExternalIp().directIp } catch (_: Exception) {}
-                // Check if initial setup needed
-                try { setupState = XrayConfigRemote(sshClient).checkSetupState() } catch (_: Exception) {}
-            } catch (e: Exception) { error = e.message }
+                setupState = try {
+                    XrayConfigRemote(sshClient).checkSetupState(s.activeCore)
+                } catch (_: Exception) { null }
+            } catch (e: Exception) { status = null; error = e.message ?: "Не удалось загрузить статус" }
             finally { loading = false }
         }
     }
@@ -133,7 +145,7 @@ fun DashboardScreen(sshClient: SshClient?) {
             }
 
             // Initial setup banner
-            if (setupState?.needsSetup == true) {
+            if (status?.activeCore == ProxyCore.XRAY && setupState?.needsSetup == true) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)
@@ -143,12 +155,12 @@ fun DashboardScreen(sshClient: SshClient?) {
                             Icon(Icons.Default.RocketLaunch, null, Modifier.size(24.dp),
                                 tint = MaterialTheme.colorScheme.tertiary)
                             Spacer(Modifier.width(8.dp))
-                            Text("Первоначальная настройка", fontWeight = FontWeight.Bold)
+                            Text("Первоначальная настройка Xray", fontWeight = FontWeight.Bold)
                         }
                         Spacer(Modifier.height(8.dp))
                         Text(
                             if (setupState?.xkeenInstalled == true)
-                                "xkeen установлен, но серверы не настроены. Вставьте VLESS-ссылки для быстрой настройки."
+                                "Добавьте серверы Xray с помощью VLESS-ссылок."
                             else "xkeen не найден на роутере. Сначала установите xkeen.",
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -209,12 +221,41 @@ fun DashboardScreen(sshClient: SshClient?) {
                             Text("xkeen: ${s.xkeenVersion}", style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.padding(top = 2.dp))
                         }
+                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Автозапуск XKeen", fontWeight = FontWeight.Medium)
+                                Text(when (autostart) {
+                                    true -> "Включён. При загрузке роутера XKeen запустится автоматически."
+                                    false -> "Выключен. После перезагрузки VPN придётся запустить вручную."
+                                    null -> if (loading) "Проверка…" else "Не удалось определить настройку"
+                                }, style = MaterialTheme.typography.bodySmall)
+                            }
+                            autostart?.let { enabled ->
+                                Switch(checked = enabled, enabled = !changingBoot, onCheckedChange = { desired ->
+                                    if (!changingBoot) {
+                                        changingBoot = true
+                                        error = null
+                                        scope.launch {
+                                            val cmds = RouterCommands(sshClient)
+                                            try {
+                                                cmds.setAutostart(desired)
+                                                autostart = desired
+                                            } catch (e: Exception) {
+                                                autostart = runCatching { cmds.autostart() }.getOrNull()
+                                                error = e.message
+                                            } finally { changingBoot = false }
+                                        }
+                                    }
+                                })
+                            }
+                        }
                         if (externalIp.isNotEmpty()) {
                             HorizontalDivider(Modifier.padding(vertical = 8.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Default.Language, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Внешний IP: ", style = MaterialTheme.typography.bodySmall)
+                                Text("Внешний IP роутера: ", style = MaterialTheme.typography.bodySmall)
                                 Text(externalIp, fontWeight = FontWeight.Medium,
                                     style = MaterialTheme.typography.bodySmall)
                             }
@@ -389,11 +430,11 @@ fun DashboardScreen(sshClient: SshClient?) {
     }
 
     // Setup Wizard Dialog
-    if (showSetupWizard && sshClient != null) {
+    if (showSetupWizard && status?.activeCore == ProxyCore.XRAY) {
         AlertDialog(
             onDismissRequest = { showSetupWizard = false },
             icon = { Icon(Icons.Default.RocketLaunch, null) },
-            title = { Text("Настройка xkeen") },
+            title = { Text("Настройка Xray") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     setupMessage?.let {
@@ -474,15 +515,16 @@ private fun MihomoServersCard(chain: List<String>, members: List<MihomoNode>) {
             Spacer(Modifier.height(6.dp))
             val active = chain.last()
             members.take(15).forEach { n ->
-                val alive = n.isGroup || n.delayMs > 0
+                val failed = !n.isGroup && n.delayMs == 0
                 Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                     Surface(
                         modifier = Modifier.size(8.dp),
                         shape = MaterialTheme.shapes.extraSmall,
                         color = when {
                             n.name == active -> MaterialTheme.colorScheme.primary
-                            alive -> Color(0xFF4CAF50)
-                            else -> MaterialTheme.colorScheme.error
+                            failed -> MaterialTheme.colorScheme.error
+                            n.isGroup || n.delayMs != null -> Color(0xFF4CAF50)
+                            else -> MaterialTheme.colorScheme.outline
                         }
                     ) {}
                     Spacer(Modifier.width(8.dp))
@@ -490,9 +532,14 @@ private fun MihomoServersCard(chain: List<String>, members: List<MihomoNode>) {
                         fontWeight = if (n.name == active) FontWeight.Bold else FontWeight.Normal,
                         modifier = Modifier.weight(1f))
                     Text(
-                        when { n.isGroup -> "группа"; n.delayMs > 0 -> "${n.delayMs} ms"; else -> "нет ответа" },
+                        when {
+                            n.isGroup -> "группа"
+                            n.delayMs == null -> "нет замера"
+                            failed -> "нет ответа"
+                            else -> "${n.delayMs} мс"
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (alive) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+                        color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }

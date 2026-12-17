@@ -29,6 +29,7 @@ fun SubscriptionCard(
     busy: Boolean,
     onConnect: () -> Unit,
     onSettings: () -> Unit,
+    onAddSecond: () -> Unit,
     onRefresh: () -> Unit,
     onRebench: () -> Unit,
     onGeo: () -> Unit,
@@ -42,7 +43,7 @@ fun SubscriptionCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.CloudSync, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Подписка", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text(if (status?.enabled == true && status.secondUrl.isNotBlank()) "Подписки · 2 из 2" else "Подписка", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                 if (status?.running == true) {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 }
@@ -66,8 +67,17 @@ fun SubscriptionCard(
                     }
                 }
                 else -> {
-                    Text(maskUrl(status.url), style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    listOf(status.url, status.secondUrl).filter { it.isNotBlank() }.forEachIndexed { i, url ->
+                        Text("[${i+1}] ${maskUrl(url)}", style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (status.secondUrl.isBlank()) {
+                        OutlinedButton(onClick = onAddSecond, enabled = !busy && !status.running) {
+                            Text("Добавить вторую подписку")
+                        }
+                    } else {
+                        Text("Общий пул серверов · обе ссылки в настройках", style = MaterialTheme.typography.bodySmall)
+                    }
                     Text(
                         "Обновление каждый день в ${status.settings.dailyTime} · лучших серверов: ${status.settings.topN}",
                         style = MaterialTheme.typography.bodySmall
@@ -102,7 +112,8 @@ fun SubscriptionCard(
                     val chosen = status.chosen
                     if (chosen.isNotEmpty()) {
                         HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                        Text("Работаю через (${chosen.size}):", style = MaterialTheme.typography.labelLarge)
+                        val label = if (status.lastError.isBlank()) "Работаю через" else "Последний успешный отбор"
+                        Text("$label (${chosen.size}):", style = MaterialTheme.typography.labelLarge)
                         chosen.forEach { s ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(s.name, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f),
@@ -114,7 +125,7 @@ fun SubscriptionCard(
                                 )
                             }
                         }
-                    } else if (!status.running) {
+                    } else if (!status.running && status.lastError.isBlank()) {
                         Text("Замер ещё не выполнялся: пока используются все серверы подписки.",
                             style = MaterialTheme.typography.bodySmall)
                     }
@@ -127,7 +138,7 @@ fun SubscriptionCard(
                             color = MaterialTheme.colorScheme.error
                         )
                     } else {
-                        Text("$services — только через серверы, которые они пускают:",
+                        Text("Последняя проверка доступа к $services",
                             style = MaterialTheme.typography.labelLarge)
                         val ok = status.geoOk
                         Text(
@@ -157,7 +168,7 @@ fun SubscriptionCard(
                             Text("Настройки")
                         }
                         TextButton(onClick = onDisable, enabled = !busy && !status.running, modifier = Modifier.weight(1f)) {
-                            Text("Отключить", color = MaterialTheme.colorScheme.error)
+                            Text(if (status.secondUrl.isBlank()) "Отключить" else "Отключить обе", color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
@@ -171,12 +182,19 @@ fun SubscriptionCard(
 fun SubscriptionDialog(
     xray: Boolean = false,
     initialUrl: String,
+    initialSecond: String,
+    addSecond: Boolean,
     initialSettings: SubscriptionSettings,
     editing: Boolean,
     onDismiss: () -> Unit,
-    onSave: (url: String, settings: SubscriptionSettings) -> Unit
+    onSave: (url: String, second: String, settings: SubscriptionSettings) -> Unit
 ) {
     var url by remember { mutableStateOf(initialUrl) }
+    var second by remember { mutableStateOf(initialSecond) }
+    var two by remember { mutableStateOf(addSecond || initialSecond.isNotEmpty()) }
+    val keepFirst = addSecond && initialUrl.isNotBlank() && initialSecond.isBlank()
+    val duplicate = two && url.substringBefore('#') == second.substringBefore('#')
+    val secondOk = !two || (isValidSubscriptionUrl(second) && !duplicate)
     var topN by remember { mutableStateOf(initialSettings.topN.toString()) }
     var time by remember { mutableStateOf(initialSettings.dailyTime) }
     val urlOk = isValidSubscriptionUrl(url)
@@ -186,21 +204,49 @@ fun SubscriptionDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Default.CloudSync, null) },
-        title = { Text(if (editing) "Настройки подписки" else "Подключить подписку") },
+        title = { Text(if (two) "Две подписки" else if (editing) "Настройки подписки" else "Подключить подписку") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (xray) Text("Для Xray: список VLESS-ссылок или Base64. Роутер будет сам обновлять подписку, замерять скорость и проверять геоблокировки. При необходимости приложение установит Python 3 через Entware. Серверы, добавленные вручную, сохранятся; основным пулом станет подписка.", style = MaterialTheme.typography.bodySmall)
+                if (xray) Text("Xray принимает VLESS или Base64. При необходимости приложение установит Python 3 через Entware. Ручные серверы сохранятся.", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(
-                    value = url,
+                    value = if (keepFirst) maskUrl(initialUrl) else url,
+                    readOnly = keepFirst,
                     onValueChange = { url = it.trim() },
-                    label = { Text("Ссылка подписки") },
+                    label = { Text(if (two) "Подписка 1" else "Ссылка подписки") },
                     placeholder = { Text("https://…") },
                     singleLine = true,
                     isError = url.isNotEmpty() && !urlOk,
-                    supportingText = { if (url.isNotEmpty() && !urlOk) Text("Нужна ссылка http:// или https://") },
+                    supportingText = {
+                        if (keepFirst) Text("Первая подписка сохранится. Вставьте вторую ссылку ниже.")
+                        else if (two && url.isBlank()) Text("Укажите первую ссылку или нажмите «Убрать первую»")
+                        else if (url.isNotEmpty() && !urlOk) Text("Нужна ссылка http:// или https://")
+                    },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (two) {
+                    OutlinedTextField(
+                        value = second, onValueChange = { second = it.trim() },
+                        label = { Text("Подписка 2") }, placeholder = { Text("https://…") },
+                        singleLine = true, isError = second.isNotEmpty() && !secondOk,
+                        supportingText = {
+                            if (second.isNotEmpty() && !secondOk)
+                                Text(if (duplicate) "Такая ссылка уже есть" else "Нужна HTTP(S)-ссылка")
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Роутер объединит обе подписки и выберет лучшие серверы по скорости и доступу к сервисам. Расписание общее.",
+                        style = MaterialTheme.typography.bodySmall)
+                    if (!keepFirst) Row {
+                        TextButton(onClick = { url = second; second = ""; two = false }, enabled = secondOk) {
+                            Text("Убрать первую")
+                        }
+                        TextButton(onClick = { second = ""; two = false }) { Text("Убрать вторую") }
+                    }
+                } else {
+                    TextButton(onClick = { two = true }) { Text("Добавить вторую подписку") }
+                }
                 OutlinedTextField(
                     value = topN,
                     onValueChange = { v -> topN = v.filter { it.isDigit() }.take(2) },
@@ -221,9 +267,9 @@ fun SubscriptionDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Text(
-                    "Каждый день роутер скачивает подписку, проверяет доступность всех серверов, " +
+                    "Раз в сутки роутер обновляет список, проверяет все серверы, " +
                         "замеряет скорость скачивания и отдачи у самых отзывчивых и оставляет лучшие. " +
-                        "Каждые 30 минут — быстрая проверка: если из выбранных работает меньше трёх, замер повторяется. " +
+                        "Каждые 30 минут роутер проверяет доступность выбранных серверов. " +
                         "Один замер расходует около 0,5 ГБ трафика.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -232,8 +278,8 @@ fun SubscriptionDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(url.trim(), SubscriptionSettings(topN.toInt(), time.trim())) },
-                enabled = urlOk && topOk && timeOk
+                onClick = { onSave(url.trim(), second.trim(), SubscriptionSettings(topN.toInt(), time.trim())) },
+                enabled = urlOk && secondOk && topOk && timeOk
             ) { Text(if (editing) "Сохранить" else "Подключить") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } }
@@ -241,10 +287,7 @@ fun SubscriptionDialog(
 }
 
 private fun maskUrl(url: String): String {
-    val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return url
-    val path = uri.rawPath.orEmpty()
-    val tail = if (path.length > 8) path.take(4) + "…" + path.takeLast(4) else path
-    return "${uri.scheme}://${uri.host}$tail"
+    return runCatching { java.net.URI(url).host }.getOrNull() ?: "Ссылка скрыта"
 }
 
 private fun formatTs(seconds: Long): String {

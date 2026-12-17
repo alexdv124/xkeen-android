@@ -39,6 +39,9 @@ MAX_NODES = 500
 class Failure(Exception):
     pass
 
+class Cancelled(Failure):
+    pass
+
 def run(args, timeout=30, **kwargs):
     return subprocess.run(args, timeout=timeout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
 
@@ -160,19 +163,26 @@ def parse_feed(raw):
 
 def validate_settings(settings):
     url = settings.get('url', '')
-    uri = urlsplit(url)
-    if uri.scheme not in ('http', 'https') or not uri.hostname or uri.username or any(ord(c) < 32 for c in url):
-        raise Failure('Нужна корректная HTTP(S)-ссылка подписки без логина в адресе')
+    second = settings.get('secondUrl', '')
+    if settings.get('thirdUrl') or not isinstance(second, str) or not isinstance(url, str): raise Failure('Допускаются только две подписки')
+    for value in [url] + ([second] if second != '' else []):
+        try:
+            uri = urlsplit(value)
+            if (uri.scheme not in ('http', 'https') or not uri.hostname or uri.username is not None
+                    or uri.port == 0 or any(c.isspace() or ord(c) < 32 for c in value)): raise ValueError()
+        except (TypeError, ValueError, AttributeError):
+            raise Failure('Нужна корректная HTTP(S)-ссылка подписки без логина в адресе')
+    if second and url.split('#')[0] == second.split('#')[0]: raise Failure('Эта подписка уже добавлена')
     top = settings.get('topN', 10)
     if not isinstance(top, int) or isinstance(top, bool) or not 1 <= top <= 30: raise Failure('Количество серверов: от 1 до 30')
     match = re.fullmatch(r'(\d{1,2}):(\d{2})', settings.get('dailyTime', ''))
     if not match or int(match[1]) > 23 or int(match[2]) > 59: raise Failure('Некорректное время обновления')
-    return {'url': url, 'topN': top, 'dailyTime': '%02d:%02d' % (int(match[1]), int(match[2])), 'enabled': True}
+    return {'url': url, **({'secondUrl': second} if second else {}), 'topN': top, 'dailyTime': '%02d:%02d' % (int(match[1]), int(match[2])), 'enabled': True}
 
 def download(url):
     with tempfile.TemporaryDirectory(prefix='xk-download-') as directory:
         target = Path(directory) / 'feed'
-        proto = '=https' if url.startswith('https:') else '=http,https'
+        proto = '=https' if url.lower().startswith('https:') else '=http,https'
         # URL is data in a private curl config, never shell code or a process-list argument.
         curl_conf = Path(directory) / 'curl.conf'
         atomic(curl_conf, 'url = "' + url.replace('\\', '\\\\').replace('"', '\\"') + '"\n')
@@ -491,9 +501,55 @@ SNAPSHOT_NOTICE = 'Конфиг серверов заменён. Автообн�
 def snapshot_replaced(state, managed):
     return bool(state.get('managed_hash')) and state['managed_hash'] != checksum(managed)
 
+CACHE_FILES = ('source.txt', 'source2.txt')
+
+def sources(settings):
+    return [settings[k] for k in ('url', 'secondUrl') if settings.get(k)]
+
+def load_feeds(mode, settings, old):
+    # Bind caches to the previous URLs, not the slot numbers. Promotion is transactional.
+    caches = dict(zip(sources(old), CACHE_FILES))
+    urls = sources(settings)
+    nodes, metadata, stale = {}, {}, []
+    downloaded = False
+    for i, url in enumerate(urls, 1):
+        cached = ROOT/caches[url] if url in caches else None
+        raw, feed = '', []
+        if mode not in ('bench', 'geo') or not cached or not cached.exists():
+            try:
+                raw = download(url)
+                feed = parse_feed(raw)
+                downloaded = True
+            except Cancelled: raise
+            except (Failure, OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+                if len(urls) == 1 and not isinstance(error, Failure): raise Failure('Ошибка загрузки подписки')
+                if len(urls) == 1: raise
+                if mode == 'configure' and not cached: raise Failure('Проверьте подписку №%d. Настройки сохранены без изменений' % i)
+                stale.append(str(i))
+        if not feed and cached:
+            try:
+                raw = cached.read_text()
+                feed = parse_feed(raw)
+            except Cancelled: raise
+            except (Failure, OSError, UnicodeError):
+                if mode == 'configure' or len(urls) == 1: raise Failure('Не удалось прочитать подписку №%d' % i)
+                if str(i) not in stale: stale.append(str(i))
+        metadata[CACHE_FILES[i-1]] = raw if feed else ''
+        for node in feed:
+            if len(urls) == 2: node['name'] = '[%d] %s' % (i, node['name'])
+            nodes.setdefault(node['key'], node)
+    if not nodes or (not downloaded and mode not in ('bench', 'geo')):
+        raise Failure('Не удалось обновить подписки. Рабочие серверы сохранены')
+    content = '\0'.join(metadata.values())
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    if len(urls) == 1 and len(caches) == 2: metadata[CACHE_FILES[1]] = ''
+    warning = 'Не обновлена подписка №' + ', '.join(stale) + '. Используются доступные данные' if stale else ''
+    return list(nodes.values()), metadata, digest, downloaded, warning
+
 def worker(mode, request=None):
     recover()
     settings = read(ROOT/'settings.json')
+    old = settings
     previous = read(ROOT/'state.json')
     if mode == 'disable':
         settings['enabled'] = False
@@ -501,7 +557,7 @@ def worker(mode, request=None):
         return
     if mode == 'configure':
         incoming = validate_settings(read(request))
-        if settings.get('url') != incoming['url']: previous = {}
+        if sources(settings) != sources(incoming): previous = {}
         settings = incoming
     elif not settings.get('enabled'): return
     require_core()
@@ -511,24 +567,21 @@ def worker(mode, request=None):
     if snapshot_replaced(previous, originals.get(MANAGED)):
         if mode != 'configure': raise Failure(SNAPSHOT_NOTICE)
         previous = {}
-    cached = ROOT/'source.txt'
-    use_cache = mode in ('bench', 'geo') and cached.exists()
-    raw = cached.read_text() if use_cache else download(settings['url'])
-    nodes = parse_feed(raw)
-    digest = hashlib.sha256(raw.encode()).hexdigest()
+    nodes, feeds, digest, downloaded, warning = load_feeds(mode, settings, old)
+    if not downloaded and not warning: warning = previous.get('source_warning', '')
     selected = measure(nodes, settings['topN'], previous, geo_only=mode == 'geo',
                        check=mode == 'check' and digest == previous.get('source_hash'))
     if selected is None:
-        previous['last_check'] = int(time.time()); previous['last_error'] = ''; save(ROOT/'state.json', previous); return
+        previous['last_check'] = int(time.time()); previous['last_error'] = previous['source_warning'] = warning; save(ROOT/'state.json', previous); return
     first = MANAGED not in originals
     updates = prepare(originals, selected, first)
     state = dict(selected)
     state['best'] = [n['key'] for n in selected['best']]
     state.update({'source_hash': digest, 'managed_hash': checksum(updates[MANAGED]),
-                  'last_update': previous.get('last_update', 0) if use_cache else int(time.time()),
-                  'last_error': '', 'count': len(nodes)})
+                  'last_update': previous.get('last_update', 0) if not downloaded else int(time.time()),
+                  'last_error': warning, 'source_warning': warning, 'count': len(nodes)})
     metadata = {'state.json': json.dumps(state, ensure_ascii=False)}
-    if not use_cache: metadata['source.txt'] = raw
+    if downloaded: metadata.update(feeds)
     if mode == 'configure': metadata['settings.json'] = json.dumps(settings)
     publish(originals, updates, metadata, settings if mode == 'configure' else None)
 
@@ -547,7 +600,7 @@ def status():
     if settings.get('enabled') and not running and snapshot_replaced(state, existing(CONFIGS/MANAGED)):
         state = {'last_error': SNAPSHOT_NOTICE}
     cron = CRON.read_text() if CRON.exists() else ''
-    return {'enabled': settings.get('enabled', False), 'url': settings.get('url', ''),
+    return {'enabled': settings.get('enabled', False), 'url': settings.get('url', ''), 'secondUrl': settings.get('secondUrl', ''),
             'settings': {'topN': settings.get('topN', 10), 'dailyTime': settings.get('dailyTime', '04:00')},
             'scriptInstalled': True, 'cronInstalled': str(SCRIPT)+' daily ' in cron and str(SCRIPT)+' check ' in cron, 'running': running,
             'last_update': state.get('last_update', 0), 'last_bench': state.get('last_bench', 0),
@@ -607,7 +660,7 @@ def main(args):
         if mode == 'check' and (ROOT/'daily.pending').exists(): mode = 'daily'
     try:
         # SIGTERM closes temporary probes and rolls back through regular exception handling.
-        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(Failure('Обновление прервано')))
+        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(Cancelled('Обновление прервано')))
         worker(mode, request)
         if mode in ('daily', 'configure', 'disable'): (ROOT/'daily.pending').unlink(missing_ok=True)
     except Exception as error:

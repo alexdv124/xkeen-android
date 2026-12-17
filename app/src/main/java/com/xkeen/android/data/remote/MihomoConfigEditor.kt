@@ -1,6 +1,8 @@
 package com.xkeen.android.data.remote
 
 import com.xkeen.android.data.ssh.sha256Hex
+import com.xkeen.android.domain.model.RoutingConfig
+import com.xkeen.android.domain.model.RoutingPreset
 import org.yaml.snakeyaml.DumperOptions
 import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
@@ -28,14 +30,77 @@ internal class MihomoConfigEditor {
         return ((providers[SubscriptionNames.PROVIDER] as? Map<*, *>)?.get("url") as? String)?.takeIf { it.isNotBlank() }
     }
 
+    fun secondSubscriptionUrl(raw: String): String? {
+        val config = document(raw)
+        val providers = config["proxy-providers"] as? Map<*, *> ?: return null
+        val second = providers[SubscriptionNames.SECOND] as? Map<*, *> ?: return null
+        if (!ownsSecond(config)) return null
+        return (second["url"] as? String)?.takeIf { it.isNotBlank() }
+    }
+
+    private fun ownsSecond(config: Map<String, Any?>): Boolean =
+        maps(config["proxy-groups"]).any { group ->
+            name(group) in SubscriptionNames.GROUPS && isManagedGroup(group) &&
+                (group["use"] as? List<*>)?.contains(SubscriptionNames.SECOND) == true
+        }
+
     /** Only the download of the managed subscription should bypass the routing rules. */
     fun directSubscription(raw: String): String {
         val config = document(raw)
         val providers = map(config["proxy-providers"])
-        val provider = map(providers[SubscriptionNames.PROVIDER])
-        if (provider["proxy"] == "DIRECT") return raw
-        config["proxy-providers"] = providers + (SubscriptionNames.PROVIDER to (provider + ("proxy" to "DIRECT")))
-        return yaml.dump(config)
+        val managed = SubscriptionNames.providers(ownsSecond(config))
+        var changed = false
+        config["proxy-providers"] = providers.mapValues { (key, value) ->
+            if (key !in managed || value !is Map<*, *> || value["proxy"] == "DIRECT") value
+            else {
+                changed = true
+                map(value) + ("proxy" to "DIRECT")
+            }
+        }
+        return if (changed) yaml.dump(config) else raw
+    }
+
+    private fun userRules(config: Map<String, Any?>): List<String> {
+        val rules = config["rules"] ?: emptyList<String>()
+        require(rules is List<*> && rules.all { it is String }) { "Некорректный список правил Mihomo" }
+        return rules.filterIsInstance<String>().filterNot { SubscriptionNames.isManagedRule(it) }
+    }
+
+    fun needsStandard(raw: String) = userRules(document(raw)).isEmpty()
+
+    /** Import server definitions without replacing the active Mihomo document. */
+    fun rebuild(existing: String, generated: String): String {
+        val current = document(existing)
+        val fresh = document(generated)
+        val proxies = maps(current["proxies"]).associateByTo(linkedMapOf(), ::name)
+        require(proxies.size == maps(current["proxies"]).size) { "В Mihomo повторяются имена серверов" }
+        val imported = maps(fresh["proxies"])
+        val groups = maps(current["proxy-groups"]).associateByTo(linkedMapOf(), ::name)
+        require(groups.size == maps(current["proxy-groups"]).size) { "В Mihomo повторяются имена групп" }
+        for (node in imported) {
+            require(name(node) !in groups) { "Имя сервера совпадает с группой Mihomo" }
+            proxies[name(node)] = node
+        }
+        for (group in maps(fresh["proxy-groups"])) {
+            val key = name(group)
+            require(key !in proxies) { "Имя группы совпадает с сервером Mihomo" }
+            val old = groups[key]
+            if (old == null) groups[key] = group
+            else {
+                require(old["type"] == group["type"]) { "Группа $key уже настроена иначе. Импорт отменён" }
+                val members = old["proxies"] ?: emptyList<String>()
+                require(members is List<*>) { "Некорректный список серверов $key" }
+                groups[key] = old + ("proxies" to (members + (group["proxies"] as List<*>)).distinct())
+            }
+        }
+        current["proxies"] = proxies.values.toList()
+        current["proxy-groups"] = groups.values.toList()
+        if (userRules(current).isEmpty()) {
+            require(MihomoRouting.PAUSED !in current) { "Не удалось восстановить приостановленные правила" }
+            val rules = userRules(fresh)
+            current["rules"] = if (subscriptionUrl(existing) != null) subscriptionRules(rules) else rules
+        }
+        return yaml.dump(current)
     }
 
     /**
@@ -44,9 +109,9 @@ internal class MihomoConfigEditor {
      * SUB-ALL (url-test over the whole subscription), the hidden SUB-BENCH selector and a loopback
      * listener used only to measure each server. PROXY gets SUB-BEST and SUB-ALL as its first members.
      */
-    fun enableSubscription(raw: String, url: String): String {
-        val clean = url.trim()
-        require(isValidSubscriptionUrl(clean)) { "Ссылка подписки должна начинаться с http:// или https://" }
+    fun enableSubscription(raw: String, url: String, secondUrl: String = "", useDat: Boolean = false): String {
+        val urls = subscriptionUrls(url, secondUrl)
+        val managed = SubscriptionNames.providers(urls.size == 2)
         val config = document(raw)
         val groups = maps(config["proxy-groups"])
         val proxyNames = maps(config["proxies"]).map { name(it) }.toSet()
@@ -57,33 +122,41 @@ internal class MihomoConfigEditor {
             throw IllegalArgumentException("В конфиге уже есть сервер с именем $it. Переименуйте его, чтобы подключить подписку")
         }
 
+        require(config["proxy-providers"] == null || config["proxy-providers"] is Map<*, *>) {
+            "Некорректный список провайдеров Mihomo"
+        }
         val providers = LinkedHashMap<String, Any?>()
         (config["proxy-providers"] as? Map<*, *>)?.forEach { (k, v) -> providers[k.toString()] = v }
-        val previous = providers[SubscriptionNames.PROVIDER] as? Map<*, *>
-        val sameSource = previous?.get("url") == clean
-        // A different provider must never inherit another source's disk cache.
-        val path = when {
-            sameSource -> previous?.get("path") as? String ?: SubscriptionNames.PROVIDER_PATH
-            else -> "./providers/xk-sub-${sha256Hex(clean).take(24)}.yaml"
+        val hadSecond = ownsSecond(config)
+        require(urls.size == 1 || hadSecond || SubscriptionNames.SECOND !in providers) {
+            "Имя xk-sub-2 уже занято другим провайдером"
         }
-        providers[SubscriptionNames.PROVIDER] = linkedMapOf(
-            "type" to "http",
-            "url" to clean,
-            "proxy" to "DIRECT",
-            "path" to path,
-            // Safety net only: the router cron refreshes daily at the chosen time.
-            "interval" to 86400,
-            "health-check" to linkedMapOf(
-                "enable" to true,
-                "url" to SubscriptionNames.TEST_URL,
-                "interval" to 600,
-                "timeout" to 5000,
-                "lazy" to false
+        val old = SubscriptionNames.providers(hadSecond).map { providers[it] as? Map<*, *> }
+        val sameSource = old.map { it?.get("url") } == urls
+        if (hadSecond) providers.remove(SubscriptionNames.SECOND)
+        urls.forEachIndexed { i, link ->
+            // A cache follows its exact URL, even if the first slot is removed.
+            val path = old.firstOrNull { it?.get("url") == link }?.get("path") as? String
+                ?: "./providers/xk-sub-${sha256Hex(link).take(24)}.yaml"
+            val item = linkedMapOf<String, Any?>(
+                "type" to "http", "url" to link, "proxy" to "DIRECT", "path" to path,
+                "interval" to 86400,
+                "health-check" to linkedMapOf(
+                    "enable" to true, "url" to SubscriptionNames.TEST_URL, "interval" to 600,
+                    "timeout" to 5000, "lazy" to false
+                )
             )
-        )
+            if (urls.size == 2) item["override"] = mapOf("additional-prefix" to "[${i + 1}] ")
+            providers[managed[i]] = item
+        }
         config["proxy-providers"] = providers
 
-        val listeners = maps(config["listeners"]).filter { it["name"] != SubscriptionNames.LISTENER }
+        val existingListeners = maps(config["listeners"])
+        require(existingListeners.none { it["name"] == SubscriptionNames.LISTENER &&
+            ((it["port"] as? Number)?.toInt() != SubscriptionNames.BENCH_PORT || it["listen"] != "127.0.0.1") }) {
+            "Имя порта проверки уже занято в конфигурации Mihomo"
+        }
+        val listeners = existingListeners.filter { it["name"] != SubscriptionNames.LISTENER }
         require(listeners.none { (it["port"] as? Number)?.toInt() == SubscriptionNames.BENCH_PORT }) {
             "Порт ${SubscriptionNames.BENCH_PORT} уже занят другим listener в конфиге Mihomo"
         }
@@ -99,7 +172,7 @@ internal class MihomoConfigEditor {
         val best = linkedMapOf<String, Any?>(
             "name" to SubscriptionNames.BEST,
             "type" to "url-test",
-            "use" to listOf(SubscriptionNames.PROVIDER),
+            "use" to managed,
             "url" to SubscriptionNames.TEST_URL,
             "interval" to 300,
             "tolerance" to 50,
@@ -110,7 +183,7 @@ internal class MihomoConfigEditor {
         val all = linkedMapOf<String, Any?>(
             "name" to SubscriptionNames.ALL,
             "type" to "url-test",
-            "use" to listOf(SubscriptionNames.PROVIDER),
+            "use" to managed,
             "url" to SubscriptionNames.TEST_URL,
             "interval" to 600,
             "tolerance" to 50,
@@ -119,7 +192,7 @@ internal class MihomoConfigEditor {
         val geo = linkedMapOf<String, Any?>(
             "name" to SubscriptionNames.GEO,
             "type" to "url-test",
-            "use" to listOf(SubscriptionNames.PROVIDER),
+            "use" to managed,
             "url" to SubscriptionNames.TEST_URL,
             "interval" to 300,
             "tolerance" to 50,
@@ -130,7 +203,7 @@ internal class MihomoConfigEditor {
         val bench = linkedMapOf<String, Any?>(
             "name" to SubscriptionNames.BENCH,
             "type" to "select",
-            "use" to listOf(SubscriptionNames.PROVIDER),
+            "use" to managed,
             "hidden" to true
         )
 
@@ -149,8 +222,9 @@ internal class MihomoConfigEditor {
         }
         config["proxy-groups"] = updated + listOf(best, all, geo, bench)
 
-        val rules = (config["rules"] as? List<*>).orEmpty().filterNot { SubscriptionNames.isManagedRule(it) }
-        config["rules"] = subscriptionRules(rules.ifEmpty { listOf("MATCH,PROXY") })
+        val rules = userRules(config)
+        if (rules.isEmpty() && useDat) config.putIfAbsent("geodata-mode", true)
+        config["rules"] = subscriptionRules(rules.ifEmpty { MihomoRouting.standard() })
         return yaml.dump(config)
     }
 
@@ -158,7 +232,7 @@ internal class MihomoConfigEditor {
     fun disableSubscription(raw: String): String {
         val config = document(raw)
         (config["proxy-providers"] as? Map<*, *>)?.let { providers ->
-            val rest = providers.filterKeys { it != SubscriptionNames.PROVIDER }
+            val rest = providers.filterKeys { it !in SubscriptionNames.providers(ownsSecond(config)) }
             if (rest.isEmpty()) config.remove("proxy-providers") else config["proxy-providers"] = rest
         }
         maps(config["listeners"]).filter { it["name"] != SubscriptionNames.LISTENER }.let {
@@ -193,7 +267,7 @@ internal class MihomoConfigEditor {
         val filters = maps(old["proxy-groups"])
             .filter { name(it) in SubscriptionNames.GROUPS && (it["filter"] as? String)?.isNotBlank() == true }
             .associate { name(it) to it["filter"] }
-        val withSub = document(enableSubscription(newRaw, url))
+        val withSub = document(enableSubscription(newRaw, url, secondSubscriptionUrl(oldRaw).orEmpty()))
         withSub["proxy-groups"] = maps(withSub["proxy-groups"]).map { group ->
             filters[name(group)]?.let { f -> group.toMutableMap().apply { put("filter", f) } } ?: group
         }
@@ -300,8 +374,69 @@ internal class MihomoConfigEditor {
         return yaml.dump(config)
     }
 
+    // Keep the exception as one identifiable rule. A user's individual DIRECT rules
+    // must survive switching Zona on and off, even when they cover the same host.
+    private val zonaDomains = XrayConfigRemote.ZONA_DOMAINS.map { "DOMAIN-SUFFIX,${it.removePrefix("domain:")}" }
+    private val zonaIps = XrayConfigRemote.ZONA_IPS.map { "IP-CIDR,$it" }
+    private val zonaRule = (zonaDomains + zonaIps.map { "$it,no-resolve" })
+        .joinToString(",", "OR,(", "),DIRECT") { "($it)" }
+    private val legacyZona = zonaDomains.map { "$it,DIRECT" } + zonaIps.map { "$it,DIRECT,no-resolve" }
+
+    private fun routingRules(config: Map<String, Any?>): List<String> {
+        val rules = config["rules"]
+        require(rules is List<*> && rules.isNotEmpty()) { "В конфигурации Mihomo нет правил маршрутизации" }
+        return rules.map { requireNotNull(it as? String) { "Некорректное правило Mihomo" } }
+    }
+
+    fun routingConfig(raw: String, base: RoutingConfig): RoutingConfig {
+        val config = document(raw)
+        val rules = MihomoRouting.effective(config)
+        val legacy = rules.containsAll(legacyZona)
+        return MihomoRouting.read(config, base, zonaRule in rules || legacy, if (legacy) legacyZona else emptyList())
+    }
+
+    fun editRouting(raw: String, before: RoutingConfig, next: RoutingConfig, useDat: Boolean = false): String {
+        require(routingConfig(raw, RoutingConfig(quicBlocked = before.quicBlocked)) == before) {
+            "Маршруты изменились. Обновите экран"
+        }
+        if (before.zonaDirect != next.zonaDirect) return setZonaDirect(raw, next.zonaDirect)
+        val config = document(raw)
+        val groups = maps(config["proxy-groups"])
+        require(next.preset == RoutingPreset.ALL_DIRECT || groups.any { name(it) == "PROXY" }) {
+            "Для маршрутизации нужна группа PROXY"
+        }
+        val subscribed = groups.any { name(it) == SubscriptionNames.GEO && isManagedGroup(it) }
+        MihomoRouting.edit(config, before, next, subscribed)
+        if (useDat) config.putIfAbsent("geodata-mode", true)
+        return yaml.dump(config)
+    }
+
+    fun useDat(raw: String): String = yaml.dump(document(raw).apply { putIfAbsent("geodata-mode", true) })
+
+    fun geoMode(raw: String): Boolean? = document(raw)["geodata-mode"] as? Boolean
+
+    fun setZonaDirect(raw: String, enabled: Boolean): String {
+        val config = document(raw)
+        val rules = routingRules(config).toMutableList()
+        val legacy = rules.containsAll(legacyZona)
+        if (enabled == (zonaRule in rules || legacy)) return raw
+        if (enabled) {
+            require(rules.last().trim() != "MATCH,DIRECT") { "Включён режим «Всё напрямую». Обновите экран" }
+            // Keep the benchmark listener and per-device policies ahead of Zona.
+            val index = rules.indexOfFirst { it != SubscriptionNames.BENCH_RULE &&
+                !it.startsWith("SRC-IP-CIDR,") && !it.startsWith("SRC-IP-CIDR6,") }
+            rules.add(if (index < 0) rules.size else index, zonaRule)
+        } else {
+            rules.removeAll { it == zonaRule }
+            if (legacy) legacyZona.forEach { rules.remove(it) }
+        }
+        config["rules"] = rules
+        return yaml.dump(config)
+    }
+
     fun replaceRules(raw: String, rules: List<String>): String {
         val config = document(raw)
+        config.remove(MihomoRouting.PAUSED)
         require(rules.none { it.endsWith(",PROXY") } || maps(config["proxy-groups"]).any { name(it) == "PROXY" }) {
             "Для пресетов маршрутизации нужна группа Mihomo с именем PROXY"
         }
@@ -327,14 +462,19 @@ internal class MihomoConfigEditor {
             target == "DIRECT" && parts.firstOrNull() in setOf(
                 "SRC-IP-CIDR", "SRC-IP-CIDR6", "IP-CIDR", "IP-CIDR6",
                 "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "AND"
-            ) && !(parts.firstOrNull() == "DOMAIN-SUFFIX" && parts.getOrNull(1) in setOf("ru", "su", "рф"))
+            ) && !(parts.firstOrNull() == "DOMAIN-SUFFIX" && parts.getOrNull(1) in setOf("ru", "su", "рф", "xn--p1ai"))
         }
         // Explicit direct routes beat geo-service defaults; broad RU GEOIP/GEOSITE
         // defaults still follow GEO, otherwise the geo-block workaround is ineffective.
         return bench + direct + SubscriptionNames.GEO_RULES + rest
     }
 
-    private fun document(raw: String): MutableMap<String, Any?> = map(yaml.load<Any>(raw)).toMutableMap()
+    private fun document(raw: String): MutableMap<String, Any?> =
+        map(yaml.load<Any>(raw)).toMutableMap().apply {
+            // Stock XKeen uses an unquoted off. SnakeYAML (YAML 1.1) reads it as
+            // false, but Mihomo requires a mode string. Keep real flags boolean.
+            if (this["find-process-mode"] == false) this["find-process-mode"] = "off"
+        }
 
     private fun maps(value: Any?): List<Map<String, Any?>> {
         if (value == null) return emptyList()

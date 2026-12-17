@@ -60,7 +60,8 @@ data class SubscriptionStatus(
     val servers: List<BenchServer> = emptyList(),
     /** False for configs made by 1.7.x: SUB-GEO appears after re-saving the settings. */
     val geoGroup: Boolean = false,
-    val geoServers: List<GeoServer> = emptyList()
+    val geoServers: List<GeoServer> = emptyList(),
+    val secondUrl: String = ""
 ) {
     val chosen: List<BenchServer> get() = servers.filter { it.chosen }
     val geoOk: List<GeoServer> get() = geoServers.filter { it.ok }
@@ -85,8 +86,8 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
         val path = RouterCommands(ssh).findMihomoConfigPath()
         val raw = if (path.isBlank()) "" else ssh.readFile(path)
         val editor = MihomoConfigEditor()
-        val url = runCatching { editor.subscriptionUrl(raw) }.getOrNull().orEmpty()
-        val geoGroup = runCatching { editor.hasGroup(raw, SubscriptionNames.GEO) }.getOrDefault(false)
+        val url = if (raw.isBlank()) "" else editor.subscriptionUrl(raw).orEmpty()
+        val geoGroup = raw.isNotBlank() && editor.hasGroup(raw, SubscriptionNames.GEO)
         val out = ssh.exec(
             "S=${SubscriptionNames.SCRIPT}; " +
                 "[ -x \"\$S\" ] && echo SCRIPT=1; " +
@@ -109,6 +110,7 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
         val base = SubscriptionStatus(
             enabled = url.isNotBlank(),
             url = url,
+            secondUrl = if (url.isEmpty()) "" else editor.secondSubscriptionUrl(raw).orEmpty(),
             settings = settings,
             scriptInstalled = "SCRIPT=1" in head,
             cronInstalled = "CRON=1" in head,
@@ -152,23 +154,30 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
     }
 
     /** Installs the script, config changes and cron, then starts the first refresh in background. */
-    suspend fun enable(url: String, settings: SubscriptionSettings): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        if (isXray) return@withContext XraySubscriptionRemote(ssh).enable(url, settings)
+    suspend fun enable(url: String, settings: SubscriptionSettings, secondUrl: String = ""): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (isXray) return@withContext XraySubscriptionRemote(ssh).enable(url, settings, secondUrl)
         try {
-            require(isValidSubscriptionUrl(url)) { "Ссылка подписки должна начинаться с http:// или https://" }
+            subscriptionUrls(url, secondUrl)
             val cmds = RouterCommands(ssh)
             val path = cmds.findMihomoConfigPath()
             require(path.isNotBlank()) { "Конфиг Mihomo не найден" }
             val tools = ssh.exec("for t in curl jq yq crond; do command -v \$t >/dev/null 2>&1 || echo \$t; done").stdout.trim()
             require(tools.isEmpty()) { "На роутере не хватает: ${tools.lines().joinToString(", ")}. Установите через opkg" }
 
-            installScript(path, settings)
-            val (ok, msg) = MihomoConfigRemote(ssh).enableSubscription(url)
+            installScript()
+            val (ok, msg) = MihomoConfigRemote(ssh).enableSubscription(url, secondUrl)
             if (!ok) return@withContext false to msg
-            runCatching { MihomoApi(ssh).select("PROXY", SubscriptionNames.BEST) }
-            installCron(settings)
-            val started = startInBackground("daily", delaySeconds = 3)
-            true to "${msg.trimEnd('.')}. " + (if (started) "Роутер загружает подписку и замеряет скорость серверов, это займёт несколько минут. "
+            try {
+                ssh.writeFileB64(SubscriptionNames.CONF, buildConf(path, settings))
+                installCron(settings)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                return@withContext false to "Подписка подключена, но расписание не подтверждено. Повторите сохранение настроек подписки."
+            }
+            val selected = runCatching { MihomoApi(ssh).select("PROXY", SubscriptionNames.BEST) }.getOrDefault(false)
+            val started = startInBackground("initial", delaySeconds = 3)
+            true to "${msg.trimEnd('.')}. " +
+                (if (selected) "" else "Автовыбор не подтверждён. Проверьте группу PROXY. ") + (if (started) "Роутер проверяет серверы и замеряет скорость. Это займёт несколько минут. "
                 else "Замер поставлен в очередь на следующую плановую проверку. ") + "Обновление каждый день в ${settings.dailyTime}."
         } catch (e: Exception) {
             false to (e.message ?: "Не удалось подключить подписку")
@@ -184,20 +193,21 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
         try {
             val path = RouterCommands(ssh).findMihomoConfigPath()
             require(path.isNotBlank()) { "Конфиг Mihomo не найден" }
-            installScript(path, settings)
-            installCron(settings)
+            installScript()
             val raw = ssh.readFile(path)
             val editor = MihomoConfigEditor()
-            val url = editor.subscriptionUrl(raw)
+            val url = requireNotNull(editor.subscriptionUrl(raw)) { "Подписка изменилась. Обновите список серверов" }
             var extra = ""
-            val addGeo = url != null && !editor.hasGroup(raw, SubscriptionNames.GEO)
-            if (url != null && (addGeo || editor.directSubscription(raw) != raw)) {
+            val addGeo = !editor.hasGroup(raw, SubscriptionNames.GEO)
+            if (addGeo || editor.directSubscription(raw) != raw) {
                 val (ok, msg) = MihomoConfigRemote(ssh).upgradeSubscription(url)
                 if (!ok) return@withContext false to msg
                 extra = if (addGeo && startInBackground("geo", delaySeconds = 2))
                     " Включён обход геоблока для ${SubscriptionNames.GEO_SERVICES.joinToString()}: роутер подбирает для них серверы."
                 else ""
             }
+            ssh.writeFileB64(SubscriptionNames.CONF, buildConf(path, settings))
+            installCron(settings)
             true to "Настройки сохранены. Обновление каждый день в ${settings.dailyTime}, серверов: ${settings.topN}.$extra"
         } catch (e: Exception) {
             false to (e.message ?: "Не удалось сохранить настройки")
@@ -238,7 +248,7 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
      * Returns false when another run holds the lock.
      */
     private suspend fun startInBackground(mode: String, delaySeconds: Int): Boolean {
-        val busy = if (mode == "daily") "touch ${SubscriptionNames.DIR}/daily.pending && echo QUEUED" else "echo BUSY"
+        val busy = if (mode == "daily" || mode == "initial") "touch ${SubscriptionNames.DIR}/daily.pending && echo QUEUED" else "echo BUSY"
         val helpers = requireNotNull(javaClass.getResourceAsStream("/xk-config-lock.sh"))
             .bufferedReader().use { it.readText() }
         val out = ssh.exec(
@@ -254,7 +264,7 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
         return out.stdout.trim() == "STARTED"
     }
 
-    private suspend fun installScript(configPath: String, settings: SubscriptionSettings) {
+    private suspend fun installScript() {
         val script = requireNotNull(javaClass.getResourceAsStream("/xk-sub.sh")) { "Скрипт подписки не найден в приложении" }
             .bufferedReader().use { it.readText() }
         ssh.exec("mkdir -p ${SubscriptionNames.DIR}")
@@ -262,7 +272,6 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
             .bufferedReader().use { it.readText() }
         ssh.writeFileB64("${SubscriptionNames.DIR}/xk-config-lock.sh", lockScript)
         ssh.writeFileB64(SubscriptionNames.SCRIPT, script)
-        ssh.writeFileB64(SubscriptionNames.CONF, buildConf(configPath, settings))
         val chmod = ssh.exec("chmod 755 ${SubscriptionNames.SCRIPT} && echo OK")
         check("OK" in chmod.stdout) { "Не удалось установить скрипт подписки: ${chmod.stderr.take(200)}" }
     }

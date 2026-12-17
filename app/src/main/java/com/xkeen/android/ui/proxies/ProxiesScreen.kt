@@ -54,12 +54,17 @@ fun ProxiesScreen(sshClient: SshClient?) {
     var selectedNames by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingDeletion by remember { mutableStateOf<Set<String>>(emptySet()) }
     var subStatus by remember { mutableStateOf<SubscriptionStatus?>(null) }
+    var addSecond by remember { mutableStateOf(false) }
     var showSubDialog by remember { mutableStateOf(false) }
     var confirmSubDisable by remember { mutableStateOf(false) }
 
     suspend fun refresh() {
         if (sshClient == null) return
         loading = true; error = null
+        subStatus = null
+        proxies = emptyList()
+        mihomoSelectable = false
+        configState = ConfigState.Empty
         activeCore = ProxyCore.UNKNOWN
         deletableNames = emptySet()
         try {
@@ -76,9 +81,10 @@ fun ProxiesScreen(sshClient: SshClient?) {
                     proxies = emptyList(); mihomoSelectable = false
                 } else {
                     val nodes = api.getProxies()
+                    if (nodes.isEmpty()) error = "Не удалось получить серверы через API Mihomo. Проверьте статус ядра и повторите загрузку"
                     val selector = nodes["PROXY"]?.takeIf { it.isGroup }
                     val now = selector?.now ?: ""
-                    mihomoSelectable = selector != null
+                    mihomoSelectable = selector?.type == "Selector"
                     val hidden = setOf("direct", "reject", "rejectdrop", "compatible", "pass")
                     // Members of PROXY in their order (groups first as configured), then local
                     // servers that are not in PROXY, so they stay visible for deletion.
@@ -99,10 +105,10 @@ fun ProxiesScreen(sshClient: SshClient?) {
                             else -> ""
                         }
                         ProxyInfo(n.name, description, 0, n.type.lowercase(),
-                            selected = n.name == now, delayMs = if (n.isGroup) 0 else n.delayMs)
+                            selected = n.name == now, delayMs = if (n.isGroup) 0 else n.delayMs ?: 0)
                     }
                 }
-                subStatus = try { SubscriptionRemote(sshClient).status() } catch (_: Exception) { null }
+                subStatus = SubscriptionRemote(sshClient, core).status()
             } else {
                 val config = XrayConfigRemote(sshClient)
                 configState = config.detectConfigState()
@@ -153,8 +159,12 @@ fun ProxiesScreen(sshClient: SshClient?) {
         loading = true
         scope.launch {
             try {
-                val (_, msg) = action(SubscriptionRemote(client, activeCore))
-                actionMessage = msg
+                val core = activeCore
+                check(core != ProxyCore.UNKNOWN && RouterCommands(client).getCoreState().activeCore == core) {
+                    "Ядро изменилось. Обновите список серверов"
+                }
+                val (ok, msg) = action(SubscriptionRemote(client, core))
+                actionMessage = if (ok) msg else "Операция не завершена. $msg"
                 refresh()
             } catch (e: Exception) { actionMessage = e.message }
             finally { loading = false }
@@ -167,7 +177,13 @@ fun ProxiesScreen(sshClient: SshClient?) {
         if (subStatus?.running != true) return@LaunchedEffect
         while (true) {
             kotlinx.coroutines.delay(5000)
-            val next = try { SubscriptionRemote(client, activeCore).status() } catch (_: Exception) { null } ?: continue
+            if (loading) continue
+            val next = try { SubscriptionRemote(client, activeCore).status() } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                error = "Не удалось обновить состояние подписки. Повторите загрузку"
+                subStatus = null
+                break
+            }
             if (!next.running) { refresh(); break }
             subStatus = next
         }
@@ -245,14 +261,15 @@ fun ProxiesScreen(sshClient: SshClient?) {
                                 }
                             }
                         }
-                        if (activeCore != ProxyCore.UNKNOWN) {
+                        if (activeCore != ProxyCore.UNKNOWN && subStatus != null) {
                             item {
                                 SubscriptionCard(
                                     xray = activeCore == ProxyCore.XRAY,
                                     status = subStatus,
                                     busy = loading,
-                                    onConnect = { showSubDialog = true },
-                                    onSettings = { showSubDialog = true },
+                                    onConnect = { addSecond = false; showSubDialog = true },
+                                    onAddSecond = { addSecond = true; showSubDialog = true },
+                                    onSettings = { addSecond = false; showSubDialog = true },
                                     onRefresh = { subscriptionAction { it.refreshNow() } },
                                     onRebench = { subscriptionAction { it.rebenchNow() } },
                                     onGeo = { subscriptionAction { it.recheckGeo() } },
@@ -282,7 +299,9 @@ fun ProxiesScreen(sshClient: SshClient?) {
                                                     scope.launch {
                                                         loading = true
                                                         try {
-                                                            MihomoApi(sshClient).testGroupDelay("PROXY")
+                                                            val results = MihomoApi(sshClient).testGroupDelay("PROXY")
+                                                            actionMessage = if (results.isEmpty()) "Mihomo не вернул замеры. Повторите проверку позже"
+                                                                else "Ответили ${results.values.count { it > 0 }} из ${results.size} проверенных"
                                                             refresh()
                                                         } catch (e: Exception) { actionMessage = e.message }
                                                         finally { loading = false }
@@ -388,15 +407,17 @@ fun ProxiesScreen(sshClient: SshClient?) {
         SubscriptionDialog(
             xray = activeCore == ProxyCore.XRAY,
             initialUrl = current?.url.orEmpty(),
+            initialSecond = current?.secondUrl.orEmpty(),
+            addSecond = addSecond,
             initialSettings = current?.settings ?: SubscriptionSettings(),
             editing = editing,
             onDismiss = { showSubDialog = false },
-            onSave = { url, settings ->
+            onSave = { url, second, settings ->
                 showSubDialog = false
                 actionMessage = if (editing) "Сохраняю настройки…" else "Подключаю подписку, проверяю конфиг…"
                 subscriptionAction { remote ->
-                    if (editing && url == current?.url) remote.updateSettings(settings)
-                    else remote.enable(url, settings)
+                    if (editing && url == current?.url && second == current.secondUrl) remote.updateSettings(settings)
+                    else remote.enable(url, settings, second)
                 }
             }
         )
@@ -405,7 +426,7 @@ fun ProxiesScreen(sshClient: SshClient?) {
     if (confirmSubDisable && sshClient != null) {
         AlertDialog(
             onDismissRequest = { confirmSubDisable = false },
-            title = { Text("Отключить подписку?") },
+            title = { Text(if (subStatus?.secondUrl.isNullOrBlank()) "Отключить подписку?" else "Отключить обе подписки?") },
             text = { Text(if (activeCore == ProxyCore.XRAY) "Автообновление и проверки по расписанию будут отключены. Последние рабочие серверы и маршруты останутся на роутере." else "Серверы подписки и ежедневное обновление будут удалены. Останутся только серверы, добавленные вручную.") },
             confirmButton = {
                 TextButton(onClick = {
@@ -675,7 +696,7 @@ private fun anyToJsonElement(v: Any?): JsonElement = when (v) {
     is String -> JsonPrimitive(v)
     is Number -> JsonPrimitive(v)
     is Boolean -> JsonPrimitive(v)
-    is Map<*, *> -> JsonObject((v as Map<String, Any?>).mapValues { anyToJsonElement(it.value) })
+    is Map<*, *> -> JsonObject(v.entries.associate { (key, value) -> (key as String) to anyToJsonElement(value) })
     is List<*> -> JsonArray(v.map { anyToJsonElement(it) })
     is JsonElement -> v
     else -> JsonPrimitive(v.toString())

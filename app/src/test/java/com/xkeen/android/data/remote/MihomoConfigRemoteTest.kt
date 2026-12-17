@@ -151,6 +151,7 @@ internal class FakeRouter(initial: String = MIHOMO_CONFIG) : SshConnection {
         fun paths() = Regex("'([^']*)'").findAll(cmd).map { it.groupValues[1] }.toList()
         return when {
             cmd.startsWith("for f in") -> out(path)
+            cmd.contains("seed_geo()") -> out("DAT")
             cmd.startsWith("command -v curl") -> out("/opt/bin/curl")
             cmd.startsWith("grep -E") -> out("external-controller: 127.0.0.1:9090\nsecret: keep-me")
             cmd.startsWith("curl") && "/version'" in cmd -> out(if (apiAvailable) "{\"version\":\"test\"}\n200" else "\n000")

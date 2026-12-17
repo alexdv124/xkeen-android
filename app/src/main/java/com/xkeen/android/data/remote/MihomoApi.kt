@@ -4,11 +4,16 @@ import com.xkeen.android.data.ssh.SshConnection
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+
+internal fun lastProbeDelay(node: JsonObject): Int? = runCatching {
+    node["history"]?.jsonArray?.lastOrNull()?.jsonObject?.get("delay")?.jsonPrimitive?.intOrNull
+}.getOrNull()
 
 /** One proxy or proxy-group as reported by Mihomo's `/proxies` endpoint. */
 data class MihomoNode(
@@ -16,7 +21,7 @@ data class MihomoNode(
     val type: String,
     val now: String = "",                  // currently selected member (groups only)
     val all: List<String> = emptyList(),   // member names (groups only)
-    val delayMs: Int = 0,                   // last measured latency, 0 = unknown/timeout
+    val delayMs: Int? = null,              // null = not measured, 0 = failed probe
     val isGroup: Boolean = false
 )
 
@@ -92,10 +97,7 @@ class MihomoApi(private val ssh: SshConnection) {
             val now = obj["now"]?.jsonPrimitive?.contentOrNull ?: ""
             val all = obj["all"]?.let { runCatching { it.jsonArray }.getOrNull() }
                 ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
-            val delay = obj["history"]?.let { runCatching { it.jsonArray }.getOrNull() }
-                ?.lastOrNull()
-                ?.let { runCatching { it.jsonObject["delay"]?.jsonPrimitive?.intOrNull }.getOrNull() }
-                ?: 0
+            val delay = lastProbeDelay(obj)
             val isGroup = all.isNotEmpty() || type in GROUP_TYPES
             result[name] = MihomoNode(name, type, now, all, delay, isGroup)
         }
@@ -119,10 +121,7 @@ class MihomoApi(private val ssh: SshConnection) {
                 val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
                 val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: ""
                 if (type in GROUP_TYPES) return@mapNotNull null
-                val delay = obj["history"]?.let { runCatching { it.jsonArray }.getOrNull() }
-                    ?.lastOrNull()
-                    ?.let { runCatching { it.jsonObject["delay"]?.jsonPrimitive?.intOrNull }.getOrNull() }
-                    ?: 0
+                val delay = lastProbeDelay(obj)
                 MihomoNode(name, type, delayMs = delay)
             }
         }

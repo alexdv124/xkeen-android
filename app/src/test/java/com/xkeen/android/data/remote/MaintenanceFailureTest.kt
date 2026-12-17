@@ -52,6 +52,8 @@ class MaintenanceFailureTest {
 
     private class UpdateRouter(val exit: Int, val installed: String, val latest: String) : SshConnection {
         var checks = 0
+        var starts = 0
+        var output = if (exit == 0) "" else "update failed"
         override suspend fun readFile(path: String) = ""
         override suspend fun writeFileB64(path: String, content: String) = Unit
         override suspend fun exec(cmd: String, timeout: Int): SshResult {
@@ -61,9 +63,19 @@ class MaintenanceFailureTest {
                 val newest = if (checks == 1) "2.2" else latest
                 return SshResult("XKEEN_CUR=$current\nXKEEN_NEW=$newest\nAUTO=1", "", 0)
             }
-            if (cmd.startsWith("xkeen -uk")) return SshResult("", if (exit == 0) "" else "update failed", exit)
+            if (cmd == XkeenService.configuredCore) return SshResult("mihomo","",0)
+            if (cmd.startsWith("xkeen -start") || cmd.contains("start on 2>&1")) starts++
+            if (cmd.endsWith("/opt/sbin/xkeen -uk auto </dev/null 2>&1"))
+                return SshResult(output, "", exit)
             return SshResult("", "", 0)
         }
+    }
+
+    @Test fun updateKeepsStoppedServiceStopped() = runBlocking {
+        val router = UpdateRouter(0,"2.2","2.2")
+        val result = UpdatesRemote(router).updateXkeen()
+        assertTrue(result.second, result.first)
+        assertEquals(0, router.starts)
     }
 
     @Test fun `failed updater plus failed version lookup cannot report current version`() = runBlocking {
@@ -71,6 +83,17 @@ class MaintenanceFailureTest {
         assertFalse(result.second, result.first)
         assertFalse(result.second.contains("уже последней"))
         assertTrue(result.second.contains("update failed"))
+    }
+
+    @Test fun unpackFailureIncludesInstalledVersionAndHidesProgress() = runBlocking {
+        val router = UpdateRouter(1, "2.1", "2.2").apply {
+            output = "  #=#=#\r" + "#".repeat(800) + " 100.0%\ntar: _xkeen: not found in archive\n"
+        }
+        val (ok, report) = UpdatesRemote(router).updateXkeen()
+        assertFalse(ok)
+        assertTrue(report, report.startsWith("Не удалось распаковать XKeen. Осталась версия 2.1."))
+        assertTrue(report.contains("tar: _xkeen: not found in archive"))
+        assertFalse(report.contains("#"))
     }
 
     @Test fun `missing version alone is not proof of successful update`() = runBlocking {

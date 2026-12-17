@@ -16,6 +16,9 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.rememberNavController
 import com.xkeen.android.data.local.AppDatabase
 import com.xkeen.android.data.local.RouterProfileEntity
+import com.xkeen.android.data.ssh.awaitConnectionLoss
+import com.xkeen.android.data.ssh.connectionMessage
+import com.xkeen.android.data.ssh.checkShell
 import com.xkeen.android.data.ssh.SshClient
 import com.xkeen.android.domain.model.RouterProfile
 import com.xkeen.android.ui.navigation.AppNavHost
@@ -23,6 +26,9 @@ import com.xkeen.android.ui.navigation.BottomNavBar
 import com.xkeen.android.ui.settings.SettingsScreen
 import com.xkeen.android.ui.theme.XkeenTheme
 import dagger.hilt.android.AndroidEntryPoint
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -68,15 +74,35 @@ fun MainApp(database: AppDatabase) {
         scope.launch {
             val client = SshClient(profile)
             try {
-                client.exec("echo ok")
+                client.checkShell()
                 if (attempt == connectAttempt) {
                     sshClient = client
                     connectionStatus = ""
                 } else client.close() // a newer switch superseded this one
             } catch (e: Exception) {
                 client.close()
-                if (attempt == connectAttempt) connectionStatus = "Ошибка: ${e.message}"
+                if (attempt == connectAttempt) connectionStatus = e.connectionMessage()
             }
+        }
+    }
+
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(sshClient, lifecycle) {
+        val client = sshClient ?: return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            client.awaitConnectionLoss()
+            if (sshClient === client) {
+                client.close()
+                sshClient = null
+                connectionStatus = "Связь потеряна. Выберите роутер повторно"
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            connectAttempt++
+            sshClient?.close()
         }
     }
 
@@ -161,7 +187,7 @@ fun MainApp(database: AppDatabase) {
                                     text = {
                                         Row {
                                             Text(profile.alias)
-                                            if (profile.id == activeProfile?.id) {
+                                            if (sshClient != null && profile.id == activeProfile?.id) {
                                                 Spacer(Modifier.width(8.dp))
                                                 Text("✓", color = MaterialTheme.colorScheme.primary)
                                             }
