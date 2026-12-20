@@ -155,6 +155,75 @@ class HealthTests(unittest.TestCase):
         for name in ("bench.json", "geo.json"):
             self.assertEqual(self.previous, (self.folder / name).read_text())
 
+    def test_google_failure_preserves_previous_selection(self):
+        for reply in ("echo 302", "echo 200", "echo 429", "echo 000; return 28", "echo 204; return 1"):
+            with self.subTest(reply=reply):
+                result = self.run_mock("""
+                    BENCH_PORT=17899
+                    curl() {
+                        case "$*" in
+                            *google.com*) %s ;;
+                            *) echo 10000000 ;;
+                        esac
+                    }
+                    bench
+                """ % reply)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("www.google.com", (self.folder / "state").read_text())
+                self.assert_prior_selection()
+
+    def test_google_is_mandatory_only_for_best_and_backfills_in_speed_order(self):
+        result = self.run_mock("""
+            BENCH_PORT=17899; CANDIDATES=4
+            api() { echo '{"proxies":[{"name":"A","history":[{"delay":10}]},
+                {"name":"B","history":[{"delay":20}]},{"name":"C","history":[{"delay":30}]},
+                {"name":"D","history":[{"delay":40}]}]}'; }
+            api_code() {
+                if [ "$1" = PUT ]; then printf '%s' "$3" | jq -r .name > node; fi
+                echo 204
+            }
+            curl() {
+                n="$(cat node)"
+                case "$*" in
+                    *google.com*)
+                        echo "$n $*" >> probes
+                        case "$n" in
+                            D) echo 403 ;;
+                            B) if [ -f tried ]; then echo 204; else touch tried; return 28; fi ;;
+                            *) echo 204 ;;
+                        esac ;;
+                    *) case "$n" in D) echo 9000000 ;; B) echo 8000000 ;; C) echo 7000000 ;; A) echo 6000000 ;; esac ;;
+                esac
+            }
+            set_filter() { echo "$1" > installed; }
+            provider_hash() { echo updated; }
+            geo() { cut -f2 "$1" > geo_candidates; }
+            bench
+        """)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual("^(?:B|C)$", (self.folder / "installed").read_text().strip())
+        self.assertEqual(["A", "B", "C", "D"], (self.folder / "geo_candidates").read_text().splitlines())
+        rows = json.loads((self.folder / "bench.json").read_text())["servers"]
+        self.assertEqual(["B", "C"], [r["name"] for r in rows if r["chosen"]])
+        probes = (self.folder / "probes").read_text().splitlines()
+        self.assertEqual(["D", "D", "B", "B", "C"], [p.split()[0] for p in probes])
+        for probe in probes:
+            self.assertIn("socks5h://127.0.0.1:17899", probe)
+            self.assertIn("https://www.google.com/generate_204", probe)
+            self.assertNotIn("-k", probe)
+            self.assertNotIn("-L", probe)
+
+    def test_failed_selector_cannot_reuse_previous_server_for_google(self):
+        result = self.run_mock("""
+            echo candidate > ranked
+            api_code() { echo 503; }
+            curl() { touch unexpected; echo 204; }
+            google_winners ranked > chosen
+        """)
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertFalse((self.folder / "unexpected").exists())
+        self.assertEqual("", (self.folder / "chosen").read_text())
+
     def test_slow_download_keeps_prior_result_and_timestamp(self):
         result = self.run_mock("bench")
         self.assertNotEqual(0, result.returncode)
@@ -215,7 +284,7 @@ class HealthTests(unittest.TestCase):
                 if [ -f reloaded ]; then echo '{"proxies":[{"name":"test","history":[]}]}'
                 else echo '{"proxies":[{"name":"test","history":[{"delay":42}]}]}'; fi
             }
-            curl() { echo 10000000; }
+            curl() { case "$*" in *google.com*) echo 204 ;; *) echo 10000000 ;; esac; }
             geo_ok() { return 0; }
             provider_hash() { echo newly_tested; }
             bench

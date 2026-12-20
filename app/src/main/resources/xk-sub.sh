@@ -300,6 +300,38 @@ health_candidates() (
     exit 1
 )
 
+# Probe the specific hostname that serves Google Search. Keep TLS verification
+# enabled, resolve at the proxy, and reject redirects, error pages and timeouts.
+google_ok() {
+    for attempt in 1 2; do
+        status="$(curl -q -s --noproxy '' --proxy "socks5h://127.0.0.1:$BENCH_PORT" \
+            --max-time 5 -o /dev/null -w '%{http_code}' https://www.google.com/generate_204)" &&
+            [ "$status" = 204 ] && return 0
+        [ "$attempt" = 2 ] || sleep 1
+    done
+    return 1
+}
+
+# Read in speed order. A rejected server leaves room for the next candidate.
+# Only stdout is used for the filter. SUB-GEO keeps its independent candidate list.
+google_winners() {
+    accepted=0
+    while IFS="$(printf '\t')" read -r name metrics; do
+        [ "$accepted" -lt "$TOP_N" ] || break
+        code="$(api_code PUT "/proxies/$BENCH_GROUP" "$(json_name "$name")" 10)" || code=""
+        case "$code" in
+            2??) ;;
+            *) log "bench: cannot select $name for Google check" >&2; continue ;;
+        esac
+        if google_ok; then
+            printf '%s\n' "$name"
+            accepted=$((accepted + 1))
+        else
+            log "bench: Google check failed for $name (HTTP ${status:-000})" >&2
+        fi
+    done < "$1"
+}
+
 bench() {
     cand="/tmp/xk-sub.cand.$$"
     if ! health_candidates "$cand" last_error; then
@@ -349,7 +381,13 @@ bench() {
         return 1
     fi
 
-    chosen="$(head -n "$TOP_N" "$ranked" | cut -f1)"
+    chosen="$(google_winners "$ranked")"
+    if [ -z "$chosen" ]; then
+        log "bench: no server passed the Google check, keeping the previous selection"
+        rm -f "$res" "$ranked" "$cand"
+        state_set last_error "Ни один сервер не прошёл проверку www.google.com. Сохранён прежний выбор."
+        return 1
+    fi
     filter="$(printf '%s\n' "$chosen" | names_filter)"
 
     if ! set_filter "$filter"; then
