@@ -24,6 +24,7 @@ import com.xkeen.android.data.ssh.SshClient
 import com.xkeen.android.domain.model.ObservatoryState
 import com.xkeen.android.domain.model.RouterStatus
 import com.xkeen.android.domain.model.SetupState
+import com.xkeen.android.ui.proxies.ScriptUpdateCard
 import kotlinx.coroutines.launch
 
 @Composable
@@ -263,6 +264,7 @@ private fun DashboardContent(sshClient: SshClient?) {
                     }
                 }
 
+                ScriptUpdateCard(sshClient, s.activeCore, busy = loading)
                 UpdatesCard(sshClient, onUpdated = { refresh() })
 
                 // System stats

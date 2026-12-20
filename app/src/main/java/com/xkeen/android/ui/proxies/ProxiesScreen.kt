@@ -263,6 +263,9 @@ fun ProxiesScreen(sshClient: SshClient?) {
                         }
                         if (activeCore != ProxyCore.UNKNOWN && subStatus != null) {
                             item {
+                                if (subStatus?.enabled == true) {
+                                    ScriptUpdateCard(sshClient, activeCore, busy = loading || subStatus?.running == true)
+                                }
                                 SubscriptionCard(
                                     xray = activeCore == ProxyCore.XRAY,
                                     status = subStatus,
