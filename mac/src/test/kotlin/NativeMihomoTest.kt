@@ -45,11 +45,32 @@ class NativeMihomoTest {
             rules: [ "MATCH,PROXY" ]
         """.trimIndent()
         cfg.writeText(MihomoConfigEditor().enableSubscription(raw, "$base/one#6M:12345", "$base/two")
-            .let { if (filter) MihomoConfigEditor().setRussiaFilter(it, true) else it }
             .replace(SubscriptionNames.TEST_URL, "$base/test").replace("port: 17899", "port: $bench"))
         val log = File(dir, "log")
         val core = ProcessBuilder(bin, "-d", dir.path).redirectErrorStream(true).redirectOutput(log).start()
         try {
+            if (filter) {
+                // Exercise the same live reload + post-install verification as the button.
+                val ready = runTestShell("""
+                    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+                        curl -fsS --noproxy '*' http://$ctl/proxies/SUB-ALL 2>/dev/null |
+                            jq -e '.all | length == 10' >/dev/null && exit 0
+                        sleep 0.25
+                    done
+                    exit 1
+                """.trimIndent())
+                assertEquals(log.readText().takeLast(1200), 0, ready.first)
+                val old = cfg.readText()
+                val stage = File(dir, "next").apply { writeText(MihomoConfigEditor().setRussiaFilter(old, true)) }
+                val backup = File(dir, "backup")
+                val cmd = MihomoConfigTransaction.command(cfg.path, old, stage.path, backup.path,
+                    MihomoApi.Controller(ctl, ""), true, true, true)
+                val installed = runTestShell(cmd, mapOf("XK_CONFIG_LOCK" to File(dir,"lock").path, "no_proxy" to "127.0.0.1"))
+                assertEquals(installed.second, 0, installed.first)
+                assertTrue(installed.second, "XK_APPLIED" in installed.second)
+                assertEquals(old, backup.readText())
+                assertTrue(MihomoConfigEditor().excludesRussia(cfg.readText()))
+            }
             val script = scriptResource("xk-sub.sh")
             val functions = script.substring(script.indexOf("api()"), script.indexOf("state_get()"))
             val dispatch = script.substring(script.indexOf("SOURCE_FILE="), script.lastIndexOf("case \"$1\" in"))

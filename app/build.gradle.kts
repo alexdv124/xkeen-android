@@ -32,8 +32,8 @@ android {
         applicationId = "com.xkeen.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 37
-        versionName = "1.11.15"
+        versionCode = 38
+        versionName = "1.11.16"
     }
 
     signingConfigs {

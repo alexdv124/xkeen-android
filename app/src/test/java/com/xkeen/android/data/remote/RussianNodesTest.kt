@@ -63,6 +63,41 @@ class RussianNodesTest {
         assertFalse(editor.excludesRussia(editor.setRussiaFilter(result, false)))
     }
 
+    @Test fun dualFilterWithoutJqRegexVerifiesSecondFeedAndRestoresOnFailure() {
+        val dir = Files.createTempDirectory("ru-dual").toFile()
+        try {
+            val cfg = File(dir, "cfg")
+            val staged = File(dir, "next")
+            val cmd = MihomoConfigTransaction.command(cfg.path, "old", staged.path,
+                File(dir, "backup").path, MihomoApi.Controller("127.0.0.1:1", ""), true, true, true)
+            for ((name, marker) in listOf("[2] Brussels" to "XK_APPLIED", "[2] Россия" to "XK_FILTER_2",
+                "[1] Sweden" to "XK_PROVIDER_2", "[2] Paris" to "XK_FILTER_CHECK")) {
+                cfg.writeText("old")
+                staged.writeText("new")
+                val stub = """
+                    jq() {
+                        case "$*" in *'test('*|*'match('*) return 5;; esac
+                        command jq "$@"
+                    }
+                    curl() {
+                        case "$*" in
+                            */xk-sub) echo '{"proxies":[{"name":"[1] Peru"}]}';;
+                            */xk-sub-2) echo '{"proxies":[{"name":"$name"}]}';;
+                            *) echo 204;;
+                        esac
+                    }
+                    ${if (marker == "XK_FILTER_CHECK") "yq() { return 1; }" else ""}
+                """.trimIndent()
+                val result = runTestShell(stub + "\n" + cmd, mapOf("XK_CONFIG_LOCK" to File(dir, "lock").path))
+                assertTrue(result.second, marker in result.second.lines())
+                val ok = marker == "XK_APPLIED"
+                assertEquals(ok, result.first == 0)
+                if (!ok) assertTrue(result.second, "XK_ROLLED_BACK" in result.second)
+                assertEquals(if (ok) "new" else "old", cfg.readText())
+            }
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun transactionRejectsEmptyAndUnfilteredProvider() {
         val dir = Files.createTempDirectory("ru-provider").toFile()
         try {

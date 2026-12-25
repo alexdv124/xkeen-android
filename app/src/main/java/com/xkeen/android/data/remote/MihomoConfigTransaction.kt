@@ -22,7 +22,7 @@ internal object MihomoConfigTransaction {
             }.toString()
             val auth = if (controller.secret.isBlank()) "" else
                 " -H ${shellQuote("Authorization: Bearer ${controller.secret}")}"
-            "code=\$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -X PUT$auth " +
+            "code=\$(curl -sS --noproxy '*' -m 20 -o /dev/null -w '%{http_code}' -X PUT$auth " +
                 "-H 'Content-Type: application/json' --data ${shellQuote(body)} " +
                 "${shellQuote("http://${controller.base}/configs?force=true")}); " +
                 "case \"\$code\" in 2??) return 0;; *) return 1;; esac"
@@ -34,10 +34,23 @@ internal object MihomoConfigTransaction {
             SubscriptionNames.providers(dual).mapIndexed { index, provider ->
                 val url = shellQuote("http://${controller.base}/providers/proxies/$provider")
                 val prefix = if (dual) " and all(.proxies[]; .name | startswith(\"[${index + 1}] \"))" else ""
-                val args = if (excludeRussia) "--arg ru ${shellQuote(RussianNodes.PATTERN)}" else ""
-                val clean = if (excludeRussia) " and all(.proxies[]; .name | test(\$ru) | not)" else ""
-                "curl -fsS -m 15$auth $url | jq -e $args '(.proxies | length) > 0$prefix$clean' >/dev/null"
-            }.joinToString(" && ")
+                val slot = index + 1
+                // Entware jq is built --without-oniguruma: use only its JSON primitives.
+                // Pass a compact array of names to the same yq v4 required by xk-sub.sh.
+                val names = "select((.proxies | type == \"array\") and (.proxies | length > 0) " +
+                    "and all(.proxies[]; .name | type == \"string\" and length > 0)$prefix) | [.proxies[].name]"
+                val load = "xk_names=\$(curl -fsS --noproxy '*' -m 15$auth $url | jq -ce '$names') || " +
+                    "{ echo XK_PROVIDER_$slot; return 1; }"
+                if (!excludeRussia) load else {
+                    val pattern = shellQuote(RussianNodes.PATTERN)
+                    load + "\n" +
+                        "xk_match=\$(printf '%s\\n' \"\$xk_names\" | XK_RU=$pattern " +
+                        "yq -p=json -r '[.[] | test(strenv(XK_RU))] | any' -) || " +
+                        "{ echo XK_FILTER_CHECK; return 1; }\n" +
+                        "case \"\$xk_match\" in false) :;; true) echo XK_FILTER_$slot; return 1;; " +
+                        "*) echo XK_FILTER_CHECK; return 1;; esac"
+                }
+            }.joinToString("\n")
         }
         val compare = if (hash == null) "[ ! -e \"\$cfg\" ]" else
             "[ \"\$(sha256sum \"\$cfg\" | cut -d' ' -f1)\" = '$hash' ]"
@@ -78,7 +91,17 @@ internal object MihomoConfigTransaction {
             "XK_BUSY" in markers -> false to "Конфиг занят другой операцией. Повторите действие"
             "XK_CONFLICT" in markers -> false to "Конфиг изменился во время операции. Повторите действие"
             "XK_BACKUP_FAILED" in markers -> false to "Не удалось сохранить резервную копию; конфиг не изменён"
-            "XK_ROLLED_BACK" in markers -> false to "Не удалось применить конфиг. Прежний конфиг восстановлен"
+            "XK_ROLLED_BACK" in markers -> {
+                val cause = when {
+                    "XK_FILTER_CHECK" in markers -> "Не удалось проверить фильтр России. Проверьте yq версии 4 на роутере."
+                    "XK_FILTER_1" in markers -> "В подписке №1 остались серверы России."
+                    "XK_FILTER_2" in markers -> "В подписке №2 остались серверы России."
+                    "XK_PROVIDER_1" in markers -> "Не удалось подтвердить список серверов подписки №1."
+                    "XK_PROVIDER_2" in markers -> "Не удалось подтвердить список серверов подписки №2."
+                    else -> "Не удалось применить конфиг."
+                }
+                false to "$cause Прежний конфиг восстановлен"
+            }
             else -> false to "Не удалось подтвердить применение или откат. Резервная копия: $backup"
         }
     }
