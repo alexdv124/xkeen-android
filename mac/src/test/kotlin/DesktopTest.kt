@@ -9,6 +9,7 @@ import com.xkeen.android.data.ssh.checkShell
 import com.xkeen.android.data.ssh.sha256Hex
 import com.xkeen.android.data.remote.*
 import com.xkeen.android.domain.model.RouterProfile
+import com.xkeen.android.ui.proxies.SubscriptionCard
 import com.xkeen.android.ui.proxies.SubscriptionDialog
 import kotlinx.coroutines.*
 import org.apache.sshd.server.SshServer
@@ -75,6 +76,24 @@ class DesktopTest {
         ui.onNodeWithText("Убрать первую").performClick()
         ui.onNodeWithText("Сохранить").performClick()
         ui.runOnIdle { assertEquals(listOf(second,"","03:10"), result) }
+    }
+
+    @Test fun russiaButtonPreviewsAndRequiresConfirmation() {
+        val status = SubscriptionStatus(enabled = true, url = "https://one.test/sub", secondUrl = "https://two.test/sub",
+            providerNames = listOf("[1] RU-01", "[1] Peru", "[2] Brussels"))
+        var applied: SubscriptionStatus? = null
+        ui.setContent {
+            SubscriptionCard(status = status, busy = false, onConnect = {}, onSettings = {}, onAddSecond = {},
+                onRefresh = {}, onRebench = {}, onGeo = {}, onDisable = {}, onRussiaFilter = { applied = it })
+        }
+        ui.onNodeWithText("Исключить серверы России").performClick()
+        ui.onNodeWithText("Будет исключено 1 из 3").assertExists()
+        ui.onNodeWithText("[1] RU-01").assertExists()
+        ui.onNodeWithText("Отмена").performClick()
+        ui.runOnIdle { assertNull(applied) }
+        ui.onNodeWithText("Исключить серверы России").performClick()
+        ui.onNodeWithText("Исключить").performClick()
+        ui.runOnIdle { assertEquals(status, applied) }
     }
 
     @Test fun addingSecondSubscriptionProtectsFirst() {

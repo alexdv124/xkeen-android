@@ -14,6 +14,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.xkeen.android.data.remote.RussianNodes
 import com.xkeen.android.data.remote.SubscriptionNames
 import com.xkeen.android.data.remote.SubscriptionSettings
 import com.xkeen.android.data.remote.SubscriptionStatus
@@ -33,6 +34,7 @@ fun SubscriptionCard(
     onRefresh: () -> Unit,
     onRebench: () -> Unit,
     onGeo: () -> Unit,
+    onRussiaFilter: (SubscriptionStatus) -> Unit,
     onDisable: () -> Unit
 ) {
     Card(
@@ -82,6 +84,7 @@ fun SubscriptionCard(
                         "Обновление каждый день в ${status.settings.dailyTime} · лучших серверов: ${status.settings.topN}",
                         style = MaterialTheme.typography.bodySmall
                     )
+                    RussiaFilter(status, xray, busy, onRussiaFilter)
                     if (!status.cronInstalled || !status.scriptInstalled) {
                         Text(
                             "Автообновление на роутере не настроено. Откройте «Настройки» и сохраните их.",
@@ -175,6 +178,51 @@ fun SubscriptionCard(
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RussiaFilter(status: SubscriptionStatus, xray: Boolean, busy: Boolean, apply: (SubscriptionStatus) -> Unit) {
+    var confirm by remember(status.url, status.secondUrl, status.excludeRussia, xray) { mutableStateOf(false) }
+    val exclude = !status.excludeRussia
+    val label = if (exclude) "Исключить серверы России" else "Разрешить серверы России"
+    if (!exclude) Text("Серверы России исключены по названию", color = MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.bodyMedium)
+    OutlinedButton(onClick = { confirm = true }, enabled = !busy && !status.running,
+        modifier = Modifier.fillMaxWidth()) { Text(label) }
+    if (!confirm) return
+    val names = if (xray) (status.servers.map { it.name } + status.geoServers.map { it.name }).distinct()
+        else status.providerNames
+    val matches = names.filter(RussianNodes::matches)
+    val empty = exclude && !xray && names.isNotEmpty() && RussianNodes.emptySource(names, status.secondUrl.isNotBlank())
+    AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("$label?") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(if (exclude) "Роутер пропустит узлы с метками 🇷🇺, Россия, Russia, RU и названиями городов России. Страна по IP не проверяется."
+                    else "Российские серверы снова смогут участвовать в автоматическом выборе.")
+                Text(if (status.secondUrl.isBlank()) "Настройка действует для этой подписки и её обновлений."
+                    else "Настройка действует для обеих подписок и их обновлений.")
+                if (exclude) {
+                    Text(when {
+                        xray -> "Совпадений в последних замерах: ${matches.size}. Роутер проверит полный список."
+                        names.isEmpty() -> "Список серверов пока недоступен. Обновите экран."
+                        else -> "Будет исключено ${matches.size} из ${names.size}"
+                    }, fontWeight = FontWeight.SemiBold)
+                    matches.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
+                if (empty) Text("В подписке не останется серверов. Замените её и повторите попытку.", color = MaterialTheme.colorScheme.error)
+                else Text(if (xray) "Роутер при необходимости обновит скрипт Xray и заново проверит серверы. При применении возможен короткий перерыв в работе VPN."
+                    else "Mihomo перечитает конфигурацию. Новый замер скорости может израсходовать около 0,5 ГБ трафика. Правила доступа к сайтам сохранятся.")
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy && !status.running && !empty && (!exclude || xray || names.isNotEmpty()),
+                onClick = { confirm = false; apply(status) }) { Text(if (exclude) "Исключить" else "Разрешить") }
+        },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

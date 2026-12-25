@@ -115,6 +115,7 @@ internal class SubscriptionScripts(private val ssh: SshConnection, private val c
             "d255e6608eb6c0f719ec4087ff2014db3c6d4d55325414070c426c91312fdcf9"
         )
         val oldXray = setOf(
+            "085a5d733d107677a34396a204c0565e7144a775df7e0f0cdd77028291d31d90", // 1.11.14
             "29ecf33bd3908a460bf5c8a0db0ce7154b3f0496640f0a266bdd09278d6d9679",
             "33dca26bfa629e1ba2577986085c56969b44132de831fe2fb31d24faf5322e27"
         )

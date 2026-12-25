@@ -76,11 +76,13 @@ fun ProxiesScreen(sshClient: SshClient?) {
                 configState = ConfigState.Empty
                 deletableNames = MihomoConfigRemote(sshClient).getProxyNames()
                 val api = MihomoApi(sshClient)
+                var providerNames = emptyList<String>()
                 if (!api.isAvailable()) {
                     error = "На роутере нет curl — установите: opkg install curl"
                     proxies = emptyList(); mihomoSelectable = false
                 } else {
                     val nodes = api.getProxies()
+                    providerNames = nodes[SubscriptionNames.ALL]?.all.orEmpty().filterNot { it == "COMPATIBLE" }
                     if (nodes.isEmpty()) error = "Не удалось получить серверы через API Mihomo. Проверьте статус ядра и повторите загрузку"
                     val selector = nodes["PROXY"]?.takeIf { it.isGroup }
                     val now = selector?.now ?: ""
@@ -108,7 +110,7 @@ fun ProxiesScreen(sshClient: SshClient?) {
                             selected = n.name == now, delayMs = if (n.isGroup) 0 else n.delayMs ?: 0)
                     }
                 }
-                subStatus = SubscriptionRemote(sshClient, core).status()
+                subStatus = SubscriptionRemote(sshClient, core).status().copy(providerNames = providerNames)
             } else {
                 val config = XrayConfigRemote(sshClient)
                 configState = config.detectConfigState()
@@ -276,6 +278,7 @@ fun ProxiesScreen(sshClient: SshClient?) {
                                     onRefresh = { subscriptionAction { it.refreshNow() } },
                                     onRebench = { subscriptionAction { it.rebenchNow() } },
                                     onGeo = { subscriptionAction { it.recheckGeo() } },
+                                    onRussiaFilter = { before -> subscriptionAction { it.toggleRussia(before) } },
                                     onDisable = { confirmSubDisable = true }
                                 )
                             }

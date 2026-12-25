@@ -9,7 +9,7 @@ internal object MihomoConfigTransaction {
     fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     fun command(path: String, original: String?, staged: String, backup: String,
-                controller: MihomoApi.Controller?, checkProvider: Boolean = false, dual: Boolean = false): String {
+                controller: MihomoApi.Controller?, checkProvider: Boolean = false, dual: Boolean = false, excludeRussia: Boolean = false): String {
         val helpers = requireNotNull(javaClass.getResourceAsStream("/xk-config-lock.sh"))
             .bufferedReader().use { it.readText() }
         val hash = original?.let {
@@ -34,7 +34,9 @@ internal object MihomoConfigTransaction {
             SubscriptionNames.providers(dual).mapIndexed { index, provider ->
                 val url = shellQuote("http://${controller.base}/providers/proxies/$provider")
                 val prefix = if (dual) " and all(.proxies[]; .name | startswith(\"[${index + 1}] \"))" else ""
-                "curl -fsS -m 15$auth $url | jq -e '(.proxies | length) > 0$prefix' >/dev/null"
+                val args = if (excludeRussia) "--arg ru ${shellQuote(RussianNodes.PATTERN)}" else ""
+                val clean = if (excludeRussia) " and all(.proxies[]; .name | test(\$ru) | not)" else ""
+                "curl -fsS -m 15$auth $url | jq -e $args '(.proxies | length) > 0$prefix$clean' >/dev/null"
             }.joinToString(" && ")
         }
         val compare = if (hash == null) "[ ! -e \"\$cfg\" ]" else
@@ -68,8 +70,8 @@ internal object MihomoConfigTransaction {
     }
 
     suspend fun install(ssh: SshConnection, path: String, original: String?, staged: String,
-                        backup: String, controller: MihomoApi.Controller?, checkProvider: Boolean = false, dual: Boolean = false): Pair<Boolean, String> {
-        val result = ssh.exec(command(path, original, staged, backup, controller, checkProvider, dual), timeout = 120000)
+                        backup: String, controller: MihomoApi.Controller?, checkProvider: Boolean = false, dual: Boolean = false, excludeRussia: Boolean = false): Pair<Boolean, String> {
+        val result = ssh.exec(command(path, original, staged, backup, controller, checkProvider, dual, excludeRussia), timeout = 120000)
         val markers = result.stdout.lines().map { it.trim() }
         return when {
             result.exitCode == 0 && "XK_APPLIED" in markers -> true to "Применено"

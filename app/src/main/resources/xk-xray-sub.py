@@ -506,6 +506,9 @@ CACHE_FILES = ('source.txt', 'source2.txt')
 def sources(settings):
     return [settings[k] for k in ('url', 'secondUrl') if settings.get(k)]
 
+# Same letter boundaries as RussianNodes.PATTERN in the shared app.
+RU_LABEL = re.compile(r'🇷🇺|(?<![^\W\d_])(?:ru|rus|russia|russian|россия|рф|москва|moscow|msk|спб|spb|санкт[ -]?петербург|(?:st\.?|saint)[ -]?petersburg)(?![^\W\d_])', re.I)
+
 def load_feeds(mode, settings, old):
     # Bind caches to the previous URLs, not the slot numbers. Promotion is transactional.
     caches = dict(zip(sources(old), CACHE_FILES))
@@ -540,6 +543,9 @@ def load_feeds(mode, settings, old):
             nodes.setdefault(node['key'], node)
     if not nodes or (not downloaded and mode not in ('bench', 'geo')):
         raise Failure('Не удалось обновить подписки. Рабочие серверы сохранены')
+    if settings.get('excludeRussia'):
+        nodes = {k: n for k, n in nodes.items() if not RU_LABEL.search(n['name'])}
+        if not nodes: raise Failure('Фильтр исключит все серверы. Прежние настройки и серверы сохранены')
     content = '\0'.join(metadata.values())
     digest = hashlib.sha256(content.encode()).hexdigest()
     if len(urls) == 1 and len(caches) == 2: metadata[CACHE_FILES[1]] = ''
@@ -555,11 +561,16 @@ def worker(mode, request=None):
         settings['enabled'] = False
         publish({}, {}, {'settings.json': json.dumps(settings)}, settings)
         return
+    filtering = mode in ('exclude-ru', 'allow-ru')
     if mode == 'configure':
         incoming = validate_settings(read(request))
+        if settings.get('excludeRussia'): incoming['excludeRussia'] = True
         if sources(settings) != sources(incoming): previous = {}
         settings = incoming
     elif not settings.get('enabled'): return
+    if filtering:
+        settings = dict(settings, excludeRussia=mode == 'exclude-ru')
+        mode = 'bench'  # Reuse both private caches, without changing URLs or cron.
     require_core()
     originals = snapshot()
     if '05_routing.json' not in originals: raise Failure('Не найден 05_routing.json')
@@ -569,6 +580,13 @@ def worker(mode, request=None):
         previous = {}
     nodes, feeds, digest, downloaded, warning = load_feeds(mode, settings, old)
     if not downloaded and not warning: warning = previous.get('source_warning', '')
+    if settings.get('excludeRussia'):
+        # A previously verified exit may have disappeared or been renamed to RU.
+        eligible = {n['key']: n for n in nodes}
+        previous = dict(previous, geo_nodes=[eligible[n['key']] for n in previous.get('geo_nodes', [])
+                                             if n['key'] in eligible and not RU_LABEL.search(n['name'])],
+                        servers=[row for row in previous.get('servers', [])
+                                 if row['key'] in eligible and not RU_LABEL.search(row['name'])])
     selected = measure(nodes, settings['topN'], previous, geo_only=mode == 'geo',
                        check=mode == 'check' and digest == previous.get('source_hash'))
     if selected is None:
@@ -582,7 +600,7 @@ def worker(mode, request=None):
                   'last_error': warning, 'source_warning': warning, 'count': len(nodes)})
     metadata = {'state.json': json.dumps(state, ensure_ascii=False)}
     if downloaded: metadata.update(feeds)
-    if mode == 'configure': metadata['settings.json'] = json.dumps(settings)
+    if mode == 'configure' or filtering: metadata['settings.json'] = json.dumps(settings)
     publish(originals, updates, metadata, settings if mode == 'configure' else None)
 
 def acquire():
@@ -601,7 +619,7 @@ def status():
         state = {'last_error': SNAPSHOT_NOTICE}
     cron = CRON.read_text() if CRON.exists() else ''
     return {'enabled': settings.get('enabled', False), 'url': settings.get('url', ''), 'secondUrl': settings.get('secondUrl', ''),
-            'settings': {'topN': settings.get('topN', 10), 'dailyTime': settings.get('dailyTime', '04:00')},
+            'settings': {'excludeRussia': settings.get('excludeRussia', False), 'topN': settings.get('topN', 10), 'dailyTime': settings.get('dailyTime', '04:00')},
             'scriptInstalled': True, 'cronInstalled': str(SCRIPT)+' daily ' in cron and str(SCRIPT)+' check ' in cron, 'running': running,
             'last_update': state.get('last_update', 0), 'last_bench': state.get('last_bench', 0),
             'last_error': state.get('last_error', ''), 'result': {'servers': state.get('servers', [])},
@@ -640,7 +658,7 @@ def main(args):
         print('OK'); return
     if mode == 'launch':
         action = args[1]
-        if action not in ('configure', 'disable', 'daily', 'bench', 'geo'): raise Failure('Неизвестная операция')
+        if action not in ('configure', 'disable', 'daily', 'bench', 'geo', 'allow-ru', 'exclude-ru'): raise Failure('Неизвестная операция')
         request = args[2] if len(args) > 2 else ''
         if action == 'configure': validate_settings(read(request))
         fd = acquire()

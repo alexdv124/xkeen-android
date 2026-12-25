@@ -36,6 +36,7 @@ class XraySubscriptionRemote(private val ssh: SshConnection) {
                 settings?.get("dailyTime")?.jsonPrimitive?.content ?: "04:00"),
             scriptInstalled = obj["scriptInstalled"]?.jsonPrimitive?.booleanOrNull == true,
             cronInstalled = obj["cronInstalled"]?.jsonPrimitive?.booleanOrNull == true,
+            excludeRussia = settings?.get("excludeRussia")?.jsonPrimitive?.booleanOrNull == true,
             geoGroup = obj["geoGroup"]?.jsonPrimitive?.booleanOrNull == true
         )
         return SubscriptionRemote(ssh).parseStatusJson(raw, base)
@@ -58,6 +59,22 @@ class XraySubscriptionRemote(private val ssh: SshConnection) {
         }.getOrElse { false to (it.message ?: "Не удалось подключить подписку Xray") }
     }
 
+    internal suspend fun toggleRussia(before: SubscriptionStatus): Pair<Boolean, String> {
+        val scripts = SubscriptionScripts(ssh, com.xkeen.android.domain.model.ProxyCore.XRAY)
+        when (scripts.check()) {
+            ScriptState.UPDATE -> scripts.update()
+            ScriptState.CURRENT -> Unit
+            else -> return false to "Не удалось проверить скрипт Xray. Проверьте автообновление подписки."
+        }
+        val fresh = status()
+        require(fresh.enabled && !fresh.running && fresh.url == before.url &&
+            fresh.secondUrl == before.secondUrl && fresh.excludeRussia == before.excludeRussia) {
+            "Подписка изменилась или занята. Обновите список серверов."
+        }
+        val mode = if (before.excludeRussia) "allow-ru" else "exclude-ru"
+        return launch(mode)
+    }
+
     suspend fun updateSettings(settings: SubscriptionSettings): Pair<Boolean, String> {
         val current = status()
         require(current.url.isNotBlank()) { "Сначала подключите подписку" }
@@ -67,7 +84,7 @@ class XraySubscriptionRemote(private val ssh: SshConnection) {
     suspend fun start(mode: String): Pair<Boolean, String> = withContext(Dispatchers.IO) { launch(mode) }
 
     private suspend fun launch(mode: String, request: String? = null): Pair<Boolean, String> {
-        require(mode in setOf("configure", "disable", "daily", "bench", "geo"))
+        require(mode in setOf("configure", "disable", "daily", "bench", "geo", "allow-ru", "exclude-ru"))
         val result = ssh.exec("/opt/bin/python3 '$SCRIPT' launch $mode" + (request?.let { " '$it'" } ?: ""), timeout = 20000)
         return if (result.exitCode == 0 && result.stdout.trim() == "STARTED") {
             true to if (mode == "disable") "Отключаю автообновление. Текущие серверы и маршруты сохранятся."

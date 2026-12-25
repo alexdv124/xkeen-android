@@ -69,6 +69,31 @@ class MihomoConfigRemote(private val ssh: SshConnection) {
             else editor.enableSubscription(raw, expectedUrl, editor.secondSubscriptionUrl(raw).orEmpty())
         }
 
+    internal suspend fun filterRussia(before: SubscriptionStatus): Pair<Boolean, String> {
+        val exclude = !before.excludeRussia
+        return updateConfig(if (exclude) "Фильтр России включён" else "Фильтр России отключён",
+            checkProvider = true) { raw ->
+            val editor = MihomoConfigEditor()
+            require(editor.subscriptionUrl(raw) == before.url &&
+                editor.secondSubscriptionUrl(raw).orEmpty() == before.secondUrl &&
+                editor.excludesRussia(raw) == before.excludeRussia) {
+                "Подписка изменилась. Обновите список серверов."
+            }
+            val groups = MihomoApi(ssh).getProxies()
+            val all = groups[SubscriptionNames.ALL]?.all.orEmpty()
+            if (exclude) {
+                require(all.isNotEmpty()) { "Не удалось проверить список подписки. Повторите позже." }
+                require(!RussianNodes.emptySource(all, before.secondUrl.isNotBlank())) {
+                    "В одной из подписок не останется серверов. Замените её и повторите попытку."
+                }
+            }
+            val reset = setOf(SubscriptionNames.BEST, SubscriptionNames.GEO).filter { group ->
+                exclude && groups[group]?.all?.none { !RussianNodes.matches(it) && it != "COMPATIBLE" } == true
+            }.toSet()
+            editor.setRussiaFilter(raw, exclude, reset)
+        }
+    }
+
     suspend fun disableSubscription(): Pair<Boolean, String> =
         updateConfig(
             "Подписка отключена",
@@ -149,7 +174,8 @@ class MihomoConfigRemote(private val ssh: SshConnection) {
                 }
                 withContext(NonCancellable) {
                     val (installed, detail) = MihomoConfigTransaction.install(ssh, path, original, staged, backup, controller, checkProvider,
-                        checkProvider && MihomoConfigEditor().secondSubscriptionUrl(updated) != null)
+                        checkProvider && MihomoConfigEditor().secondSubscriptionUrl(updated) != null,
+                        checkProvider && MihomoConfigEditor().excludesRussia(updated))
                     if (!installed) {
                         if (detail.contains("Прежний конфиг восстановлен")) {
                             selections.forEach { runCatching { api.select(it.name, it.now) } }

@@ -12,7 +12,10 @@ import org.junit.Test
 
 /** Only loopback providers, probes and controller. No SSH, router or public service. */
 class NativeMihomoTest {
-    @Test fun dualFeedsOnLocalCore() {
+    @Test fun dualFeedsOnLocalCore() = testFeeds(false)
+    @Test fun excludesRussiaOnBothLocalFeeds() = testFeeds(true)
+
+    private fun testFeeds(filter: Boolean) {
         val bin = System.getenv("MIHOMO_TEST_BINARY").orEmpty()
         assumeTrue("Set MIHOMO_TEST_BINARY and add yq and jq to PATH", bin.isNotEmpty())
         val dir = Files.createTempDirectory("dual-core").toFile()
@@ -21,7 +24,10 @@ class NativeMihomoTest {
         server.createContext("/") { exchange ->
             if (exchange.requestURI.path == "/test") exchange.sendResponseHeaders(204, -1)
             else {
-                val bytes = "proxies:\n  - {name: Same, type: direct}\n".toByteArray()
+                val extra = if (filter) listOf("🇷🇺 1", "Russia 2", "RU03", "РОССИЯ").joinToString("") {
+                    "  - {name: '$it', type: direct}\n"
+                } else ""
+                val bytes = "proxies:\n  - {name: Same, type: direct}\n$extra".toByteArray()
                 exchange.sendResponseHeaders(200, bytes.size.toLong())
                 exchange.responseBody.use { it.write(bytes) }
             }
@@ -39,6 +45,7 @@ class NativeMihomoTest {
             rules: [ "MATCH,PROXY" ]
         """.trimIndent()
         cfg.writeText(MihomoConfigEditor().enableSubscription(raw, "$base/one#6M:12345", "$base/two")
+            .let { if (filter) MihomoConfigEditor().setRussiaFilter(it, true) else it }
             .replace(SubscriptionNames.TEST_URL, "$base/test").replace("port: 17899", "port: $bench"))
         val log = File(dir, "log")
         val core = ProcessBuilder(bin, "-d", dir.path).redirectErrorStream(true).redirectOutput(log).start()

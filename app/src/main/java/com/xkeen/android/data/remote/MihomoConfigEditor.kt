@@ -44,6 +44,40 @@ internal class MihomoConfigEditor {
                 (group["use"] as? List<*>)?.contains(SubscriptionNames.SECOND) == true
         }
 
+    fun excludesRussia(raw: String): Boolean {
+        val config = document(raw)
+        val providers = map(config["proxy-providers"])
+        return SubscriptionNames.providers(ownsSecond(config)).all {
+            val provider = providers[it] as? Map<*, *> ?: return@all false
+            RussianNodes.enabled(provider["exclude-filter"] as? String ?: "")
+        }
+    }
+
+    /** Edit only owned providers. All four groups (including the probe listener) use them.
+     * Discard a stale benchmark whitelist only if no eligible member of that group remains. */
+    fun setRussiaFilter(raw: String, exclude: Boolean, reset: Set<String> = emptySet()): String {
+        val config = document(raw)
+        val keys = SubscriptionNames.providers(ownsSecond(config))
+        val providers = map(config["proxy-providers"])
+        require(keys.all { providers[it] is Map<*, *> } &&
+            maps(config["proxy-groups"]).any { name(it) == SubscriptionNames.ALL && isManagedGroup(it) }) {
+            "Не найдены группы подписки XKeen. Обновите список серверов."
+        }
+        config["proxy-providers"] = providers.mapValues { (key, value) ->
+            if (key !in keys) value else map(value).toMutableMap().apply {
+                val existing = get("exclude-filter")
+                require(existing == null || existing is String) { "Неизвестный формат фильтра подписки" }
+                val next = RussianNodes.edit(existing as? String ?: "", exclude)
+                if (next.isEmpty()) remove("exclude-filter") else put("exclude-filter", next)
+            }
+        }
+        if (reset.isNotEmpty()) config["proxy-groups"] = maps(config["proxy-groups"]).map { group ->
+            if (isManagedGroup(group) && name(group) in reset &&
+                name(group) in setOf(SubscriptionNames.BEST, SubscriptionNames.GEO)) group - "filter" else group
+        }
+        return yaml.dump(config)
+    }
+
     /** Only the download of the managed subscription should bypass the routing rules. */
     fun directSubscription(raw: String): String {
         val config = document(raw)
@@ -147,6 +181,10 @@ internal class MihomoConfigEditor {
                 )
             )
             if (urls.size == 2) item["override"] = mapOf("additional-prefix" to "[${i + 1}] ")
+            val existing = old.firstOrNull { it?.get("url") == link }?.get("exclude-filter") as? String
+            if (existing != null) item["exclude-filter"] = existing
+            else if (old.all { RussianNodes.enabled(it?.get("exclude-filter") as? String ?: "") })
+                item["exclude-filter"] = RussianNodes.PATTERN
             providers[managed[i]] = item
         }
         config["proxy-providers"] = providers
@@ -270,6 +308,12 @@ internal class MihomoConfigEditor {
         val withSub = document(enableSubscription(newRaw, url, secondSubscriptionUrl(oldRaw).orEmpty()))
         withSub["proxy-groups"] = maps(withSub["proxy-groups"]).map { group ->
             filters[name(group)]?.let { f -> group.toMutableMap().apply { put("filter", f) } } ?: group
+        }
+        withSub["proxy-providers"] = map(withSub["proxy-providers"]).mapValues { (key, provider) ->
+            val previous = (old["proxy-providers"] as? Map<*, *>)?.get(key) as? Map<*, *>
+            val filter = previous?.get("exclude-filter") as? String
+            if (key in SubscriptionNames.providers(ownsSecond(old)) && filter != null)
+                map(provider) + ("exclude-filter" to filter) else provider
         }
         return yaml.dump(withSub)
     }

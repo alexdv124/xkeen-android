@@ -61,7 +61,9 @@ data class SubscriptionStatus(
     /** False for configs made by 1.7.x: SUB-GEO appears after re-saving the settings. */
     val geoGroup: Boolean = false,
     val geoServers: List<GeoServer> = emptyList(),
-    val secondUrl: String = ""
+    val secondUrl: String = "",
+    val excludeRussia: Boolean = false,
+    val providerNames: List<String> = emptyList()
 ) {
     val chosen: List<BenchServer> get() = servers.filter { it.chosen }
     val geoOk: List<GeoServer> get() = geoServers.filter { it.ok }
@@ -114,6 +116,7 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
             settings = settings,
             scriptInstalled = "SCRIPT=1" in head,
             cronInstalled = "CRON=1" in head,
+            excludeRussia = url.isNotBlank() && editor.excludesRussia(raw),
             geoGroup = geoGroup
         )
         parseStatusJson(body, base)
@@ -143,13 +146,13 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
             )
         }.orEmpty()
         return base.copy(
-            geoServers = geo,
+            geoServers = if (base.excludeRussia) geo.filterNot { RussianNodes.matches(it.name) } else geo,
             running = obj["running"]?.jsonPrimitive?.booleanOrNull ?: false,
             lastUpdate = s("last_update").toLongOrNull() ?: 0,
             lastBench = s("last_bench").toLongOrNull() ?: result?.get("ts")?.jsonPrimitive?.longOrNull ?: 0,
             lastError = s("last_error"),
             log = s("log"),
-            servers = servers
+            servers = if (base.excludeRussia) servers.filterNot { RussianNodes.matches(it.name) } else servers
         )
     }
 
@@ -212,6 +215,16 @@ class SubscriptionRemote(private val ssh: SshConnection, private val core: com.x
         } catch (e: Exception) {
             false to (e.message ?: "Не удалось сохранить настройки")
         }
+    }
+
+    suspend fun toggleRussia(before: SubscriptionStatus): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        require(before.enabled && !before.running) { "Дождитесь завершения проверки серверов" }
+        if (isXray) return@withContext XraySubscriptionRemote(ssh).toggleRussia(before)
+        require(core == com.xkeen.android.domain.model.ProxyCore.MIHOMO) { "Обновите список серверов" }
+        val (ok, message) = MihomoConfigRemote(ssh).filterRussia(before)
+        if (!ok) return@withContext false to message
+        val started = before.scriptInstalled && runCatching { startInBackground("bench", 1) }.getOrDefault(false)
+        true to (message + if (started) " Идёт новый замер серверов." else " Для нового отбора нажмите «Замерить».")
     }
 
     suspend fun disable(): Pair<Boolean, String> = withContext(Dispatchers.IO) {

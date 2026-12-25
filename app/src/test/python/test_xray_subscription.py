@@ -231,6 +231,52 @@ class RouterTests(unittest.TestCase):
             publish.assert_not_called()
         self.assertEqual(s.read(s.ROOT/'settings.json'), pair)
 
+    def test_russia_filter_both_caches_automatic_refresh_and_restore(self):
+        for name in ('RU01', '🇷🇺', 'РОССИЯ', 'Russia #1', '[1] СПБ-2', 'RUS', 'Moscow'):
+            self.assertTrue(s.RU_LABEL.search(name), name)
+        for name in ('Brussels', 'Peru', 'Belarus', 'GruVPN', 'Russell'):
+            self.assertFalse(s.RU_LABEL.search(name), name)
+        settings = dict(url='https://a.test', secondUrl='https://b.test', topN=2, dailyTime='04:10', enabled=True)
+        s.save(s.ROOT/'settings.json', settings)
+        ru = LINK.replace('#First', '#Russia')
+        eu = LINK.replace('example.com', 'eu.test').replace('#First', '#Brussels')
+        s.atomic(s.ROOT/'source.txt', ru)
+        s.atomic(s.ROOT/'source2.txt', eu)
+        s.save(s.ROOT/'state.json', {'geo_nodes':[s.parse_link(ru)], 'geo_verified':True})
+        def measure(nodes, top, previous, **kwargs):
+            if len(nodes) == 1:
+                self.assertEqual([n['name'] for n in nodes], ['[2] Brussels'])
+                self.assertFalse(any(s.RU_LABEL.search(n['name']) for n in previous['geo_nodes']))
+            result = selected()
+            result.update(best=nodes, geo_nodes=nodes, geo_key=nodes[0]['key'])
+            return result
+        with patch.object(s,'require_core'), patch.object(s,'measure',side_effect=measure), patch.object(s,'test_config'), patch.object(s,'set_cron') as cron, patch.object(s,'restart',return_value=True):
+            with patch.object(s,'download') as download:
+                s.worker('exclude-ru')
+                download.assert_not_called()
+            self.assertTrue(s.status()['settings']['excludeRussia'])
+            self.assertEqual(s.status()['count'], 1)
+            with patch.object(s,'download',side_effect=[ru,eu]):
+                s.worker('daily')
+            self.assertEqual(s.status()['count'], 1)
+            s.worker('allow-ru')
+            self.assertEqual(s.status()['count'], 2)
+            self.assertFalse(s.status()['settings']['excludeRussia'])
+            cron.assert_not_called()
+            self.assertEqual(s.sources(s.read(s.ROOT/'settings.json')), s.sources(settings))
+
+    def test_empty_russia_filter_leaves_working_files(self):
+        settings = dict(url='https://a.test', topN=1, dailyTime='04:00', enabled=True)
+        s.save(s.ROOT/'settings.json', settings)
+        s.atomic(s.ROOT/'source.txt', LINK.replace('#First', '#RU1'))
+        with patch.object(s,'require_core'), patch.object(s,'publish') as publish, patch.object(s,'measure') as measure:
+            with self.assertRaisesRegex(s.Failure, 'исключит все'):
+                s.worker('exclude-ru')
+            publish.assert_not_called()
+            measure.assert_not_called()
+        self.assertEqual(s.read(s.ROOT/'settings.json'), settings)
+        self.assertEqual(self.originals, s.snapshot())
+
     def test_dual_validation(self):
         pair = {'url':'https://a.test', 'secondUrl':'https://b.test','dailyTime':'04:00'}
         for change in (dict(secondUrl='https://a.test#token'),dict(secondUrl='https://u@b.test'),
