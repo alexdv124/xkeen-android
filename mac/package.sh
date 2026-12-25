@@ -16,7 +16,7 @@ swift Icon.swift
 iconutil -c icns build/XKeen.iconset -o build/XKeen.icns
 app=build/package/XKeen.app
 rm -rf "$app"
-jpackage --type app-image --name XKeen --app-version 1.11.16 --mac-package-identifier com.xkeen.mac \
+jpackage --type app-image --name XKeen --app-version 1.11.17 --mac-package-identifier com.xkeen.mac \
     --dest build/package --input build/install/xkeen-mac/lib --main-jar xkeen-mac.jar \
     --main-class com.xkeen.mac.MainKt --icon build/XKeen.icns \
     --java-options "-Dfile.encoding=UTF-8" --java-options "-Xmx512m" \
@@ -24,4 +24,4 @@ jpackage --type app-image --name XKeen --app-version 1.11.16 --mac-package-ident
     --jlink-options "--strip-debug --no-header-files --no-man-pages --compress=2"
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"
-ditto -c -k --norsrc --keepParent "$app" build/package/XKeen-1.11.16-Mac-ARM64.zip
+ditto -c -k --norsrc --keepParent "$app" build/package/XKeen-1.11.17-Mac-ARM64.zip

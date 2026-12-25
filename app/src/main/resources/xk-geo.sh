@@ -1,13 +1,15 @@
-# Appended to the shared lock helpers. cfg and dat_mode are supplied by the caller.
-set -eu
-cd "$(dirname "$cfg")"
+# Read-only comparison, also sourced by the detached worker. Paths are absolute.
 srcdir=/opt/etc/xray/dat
 digest() {
     line=$(sha256sum "$1") || return 1
     printf '%s\n' "${line%% *}"
 }
 geo_pair() {
-    for site in geosite.dat GeoSite.dat GeoSite.DAT; do [ ! -s "$site" ] || break; done
+    cd "$(dirname "$cfg")" || return 1
+    site=geosite.dat
+    for file in geosite.dat GeoSite.dat GeoSite.DAT; do
+        if [ -s "$file" ]; then site=$file; break; fi
+    done
     if [ "$dat_mode" = false ] || { [ "$dat_mode" = auto ] && { [ -s Country.mmdb ] || [ -s country.mmdb ]; }; }; then
         ip=Country.mmdb
         [ -s "$ip" ] || ip=country.mmdb
@@ -16,75 +18,40 @@ geo_pair() {
         [ -s "$ip" ] || ip=GeoIP.dat
     fi
 }
-geo_pair
-if [ "$action" = inspect ]; then
-    for target in "$site" "$ip"; do
-        if [ ! -s "$target" ]; then echo "$target отсутствует"; continue; fi
-        case "$target" in
-            *.mmdb) echo "$target (MMDB)"; continue ;;
+# Only adopt a legacy copy if it matched before the native update.
+managed() {
+    case "$1" in geosite.dat|geoip.dat) ;; *) return 1 ;; esac
+    [ -f "$1" ] && [ ! -L "$1" ] && [ ! -L ".xkeen-$1.sha256" ] &&
+        [ -s "$srcdir/${1%.dat}_v2fly.dat" ] || return 1
+    local_hash=$(digest "$1") || return 1
+    source_hash=$(digest "$srcdir/${1%.dat}_v2fly.dat") || return 1
+    [ "$local_hash" = "$source_hash" ] ||
+        grep -Fqx "$expected $1 $local_hash" "$base/before" 2>/dev/null ||
+        [ "$local_hash" = "$(cat ".xkeen-$1.sha256" 2>/dev/null)" ]
+}
+eligible() {
+    case "$1" in geosite.dat|geoip.dat) ;; *) return 1 ;; esac
+    [ -f "$1" ] && [ ! -L "$1" ] && [ ! -L ".xkeen-$1.sha256" ] &&
+        [ -s "$srcdir/${1%.dat}_v2fly.dat" ] && [ -s "$base/approved" ] || return 1
+    before=$(digest "$1") || return 1
+    after=$(digest "$srcdir/${1%.dat}_v2fly.dat") || return 1
+    [ "$before" != "$after" ] &&
+        grep -Fqx "$expected $1 $before $after" "$base/approved"
+}
+inspect_geo() {
+    geo_pair || return 1
+    for f in "$site" "$ip"; do
+        case "$f" in
+            *.mmdb) echo "GeoIP · MMDB, отдельно от XKeen"; continue ;;
             *[sS]ite*) source=geosite ;;
             *) source=geoip ;;
         esac
         src="$srcdir/${source}_v2fly.dat"
-        hash=$(digest "$target")
-        if [ -s "$src" ] && [ "$hash" = "$(digest "$src")" ]; then
-            echo "$target совпадает с XKeen"
-        else
-            echo "$target отдельная база"
+        if [ ! -s "$f" ]; then echo "$f отсутствует"
+        elif [ ! -s "$src" ]; then echo "$f · нет источника V2Fly"
+        elif [ "$(digest "$f")" = "$(digest "$src")" ]; then echo "$f совпадает с XKeen"
+        elif eligible "$f"; then echo "$f · доступна синхронизация"
+        else echo "$f · отдельная база, оставлена без изменений"
         fi
     done
-    exit 0
-fi
-xk_config_lock || exit 21
-[ "$(digest "$cfg")" = "$expected" ] || exit 22
-tmp=$(mktemp -d ./.xk-geo.XXXXXX)
-done_ok=no
-finish_geo() {
-    if [ "$done_ok" != yes ]; then
-        for f in geosite.dat geoip.dat; do
-            if [ -f "$tmp/$f.old" ]; then
-                mv -f "$tmp/$f.old" "$f" || { xk_config_unlock; exit 29; }
-            fi
-        done
-    fi
-    rm -rf "$tmp"
-    xk_config_unlock
 }
-trap finish_geo EXIT
-# Adopt copies from older app versions only when identical to the source before the update.
-for f in "$site" "$ip"; do
-    case "$f" in geosite.dat|geoip.dat) ;; *) continue ;; esac
-    src="$srcdir/${f%.dat}_v2fly.dat"
-    [ -s "$src" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
-    old=$(digest "$f")
-    if [ "$old" = "$(digest "$src")" ] || [ "$old" = "$(cat ".xkeen-$f.sha256" 2>/dev/null || true)" ]; then
-        echo "$old" > "$tmp/$f.before"
-    fi
-done
-xkeen -ug >"$tmp/update" 2>&1 || exit 23
-grep -Eiq 'ошиб|не удалось|невозможно обновить|не обнаружены|error|failed|not found' "$tmp/update" && exit 23
-grep -Eiq 'завершено|успешно обнов|updated' "$tmp/update" || exit 23
-[ "$(digest "$cfg")" = "$expected" ] || exit 22
-changed=no
-managed=0
-for f in geosite.dat geoip.dat; do
-    [ -f "$tmp/$f.before" ] || continue
-    managed=$((managed+1))
-    src="$srcdir/${f%.dat}_v2fly.dat"
-    [ -s "$src" ] && [ ! -L "$f" ] && [ "$(digest "$f")" = "$(cat "$tmp/$f.before")" ] || exit 24
-    digest "$src" > "$tmp/$f.sha256"
-    [ "$(cat "$tmp/$f.sha256")" != "$(cat "$tmp/$f.before")" ] || continue
-    cp "$src" "$tmp/$f"
-    [ "$(digest "$tmp/$f")" = "$(cat "$tmp/$f.sha256")" ] || exit 24
-    ln "$f" "$tmp/$f.old"
-    mv -f "$tmp/$f" "$f"
-    changed=yes
-done
-if [ "$changed" = yes ]; then
-    mihomo -t -d "$PWD" -f "$cfg" > "$tmp/test" 2>&1 || exit 25
-fi
-for f in geosite.dat geoip.dat; do
-    [ ! -f "$tmp/$f.sha256" ] || mv -f "$tmp/$f.sha256" ".xkeen-$f.sha256"
-done
-done_ok=yes
-echo "XK_GEO $managed $changed"

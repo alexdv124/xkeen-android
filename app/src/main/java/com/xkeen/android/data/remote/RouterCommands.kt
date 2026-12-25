@@ -706,7 +706,7 @@ fi
             when (coreState.activeCore) {
                 ProxyCore.MIHOMO -> {
                     val path = coreState.mihomoConfigPath
-                    val files = ssh.exec(MihomoGeo.geoCommand(path, ssh.readFile(path), false), 30000)
+                    val files = ssh.exec(GeoUpdates.inspect(path, ssh.readFile(path)), 30000)
                     check(files.exitCode == 0 && files.stdout.isNotBlank())
                     val detail = files.stdout.trim()
                     DiagnosticCheck("Геобазы Mihomo", if ("отсутствует" in detail || "отдельная" in detail)
@@ -743,23 +743,6 @@ fi
             }
         }
         return devices.sortedBy { it.ip }
-    }
-
-    // ========== Geosite update ==========
-
-    suspend fun updateGeoFiles(): Pair<Boolean, String> {
-        val state = getCoreState()
-        return when (state.activeCore) {
-            ProxyCore.MIHOMO -> {
-                val path = state.mihomoConfigPath
-                if (path.isBlank()) return false to "Конфиг Mihomo не найден"
-                val command = MihomoGeo.geoCommand(path, ssh.readFile(path), true)
-                MihomoGeo.result(ssh.exec(command, timeout = 180000))
-            }
-            ProxyCore.XRAY -> if (MihomoGeo.xkeenUpdated(ssh.exec("xkeen -ug 2>&1", timeout = 180000)))
-                true to "Базы XKeen обновлены" else false to "Не удалось подтвердить обновление баз XKeen"
-            ProxyCore.UNKNOWN -> false to "Не удалось определить активное ядро"
-        }
     }
 
     // ========== Backup / Restore ==========

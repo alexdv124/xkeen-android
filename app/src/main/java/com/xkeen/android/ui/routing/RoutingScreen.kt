@@ -27,6 +27,7 @@ fun RoutingScreen(sshClient: SshClient?) {
     val scope = rememberCoroutineScope()
     var routingConfig by remember(sshClient) { mutableStateOf(RoutingConfig()) }
     var proxies by remember { mutableStateOf<List<ProxyInfo>>(emptyList()) }
+    var geoBusy by remember(sshClient) { mutableStateOf(false) }
     var loading by remember(sshClient) { mutableStateOf(true) }
     var message by remember { mutableStateOf<String?>(null) }
     var showCustomRouteDialog by remember { mutableStateOf(false) }
@@ -68,7 +69,7 @@ fun RoutingScreen(sshClient: SshClient?) {
     }
 
     fun saveRouting(next: RoutingConfig) {
-        if (sshClient == null || loading || activeCore == ProxyCore.UNKNOWN) return
+        if (sshClient == null || loading || geoBusy || activeCore == ProxyCore.UNKNOWN) return
         val before = routingConfig
         if (next == before) return
         loading = true
@@ -140,7 +141,7 @@ fun RoutingScreen(sshClient: SshClient?) {
             description = "Российские сайты напрямую, остальное через VPN",
             icon = Icons.Default.SwapHoriz,
             selected = activeCore != ProxyCore.UNKNOWN && routingConfig.preset == RoutingPreset.RU_DIRECT,
-            enabled = !loading && activeCore != ProxyCore.UNKNOWN,
+            enabled = !loading && !geoBusy && activeCore != ProxyCore.UNKNOWN,
             onClick = { saveRouting(routingConfig.copy(preset = RoutingPreset.RU_DIRECT)) }
         )
 
@@ -149,7 +150,7 @@ fun RoutingScreen(sshClient: SshClient?) {
             description = "Весь трафик через прокси-серверы",
             icon = Icons.Default.VpnLock,
             selected = activeCore != ProxyCore.UNKNOWN && routingConfig.preset == RoutingPreset.ALL_VPN,
-            enabled = !loading && activeCore != ProxyCore.UNKNOWN,
+            enabled = !loading && !geoBusy && activeCore != ProxyCore.UNKNOWN,
             onClick = { saveRouting(routingConfig.copy(preset = RoutingPreset.ALL_VPN)) }
         )
 
@@ -158,7 +159,7 @@ fun RoutingScreen(sshClient: SshClient?) {
             description = "Трафик идёт через провайдера. Правила VPN сохранены и временно отключены",
             icon = Icons.Default.PublicOff,
             selected = activeCore != ProxyCore.UNKNOWN && routingConfig.preset == RoutingPreset.ALL_DIRECT,
-            enabled = !loading && activeCore != ProxyCore.UNKNOWN,
+            enabled = !loading && !geoBusy && activeCore != ProxyCore.UNKNOWN,
             onClick = { saveRouting(routingConfig.copy(preset = RoutingPreset.ALL_DIRECT)) }
         )
 
@@ -178,7 +179,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(
-                    enabled = !loading && activeCore != ProxyCore.UNKNOWN,
+                    enabled = !loading && !geoBusy && activeCore != ProxyCore.UNKNOWN,
                     checked = routingConfig.quicBlocked,
                     onCheckedChange = { saveRouting(routingConfig.copy(quicBlocked = it)) }
                 )
@@ -201,7 +202,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(
-                    enabled = !loading && activeCore != ProxyCore.UNKNOWN,
+                    enabled = !loading && !geoBusy && activeCore != ProxyCore.UNKNOWN,
                     checked = routingConfig.youtubeUnblock,
                     onCheckedChange = { saveRouting(routingConfig.copy(youtubeUnblock = it)) }
                 )
@@ -224,7 +225,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(
-                    enabled = !loading && activeCore != ProxyCore.UNKNOWN,
+                    enabled = !loading && !geoBusy && activeCore != ProxyCore.UNKNOWN,
                     checked = routingConfig.aqaraEnabled,
                     onCheckedChange = { saveRouting(routingConfig.copy(aqaraEnabled = it)) }
                 )
@@ -250,7 +251,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Switch(
-                        enabled = !loading && activeCore != ProxyCore.UNKNOWN,
+                        enabled = !loading && !geoBusy && activeCore != ProxyCore.UNKNOWN,
                         checked = routingConfig.zonaDirect,
                         onCheckedChange = { saveRouting(routingConfig.copy(zonaDirect = it)) }
                     )
@@ -284,6 +285,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                 Column(Modifier.padding(16.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
+                            enabled = !loading && !geoBusy,
                             selected = routingConfig.mode is RoutingMode.Auto,
                             onClick = {
                                 scope.launch {
@@ -301,6 +303,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                             leadingIcon = { Icon(Icons.Default.AutoMode, null, Modifier.size(16.dp)) }
                         )
                         FilterChip(
+                            enabled = !loading && !geoBusy,
                             selected = routingConfig.mode is RoutingMode.Manual,
                             onClick = {
                                 // Switch to manual — pick first proxy as default
@@ -335,6 +338,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                         ) {
                             if (routingConfig.mode is RoutingMode.Auto) {
                                 Checkbox(
+                                    enabled = !loading && !geoBusy,
                                     checked = isInBalancer,
                                     onCheckedChange = { checked ->
                                         val newTags = if (checked) routingConfig.balancerTags + proxy.tag
@@ -354,6 +358,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                                 )
                             } else {
                                 RadioButton(
+                                    enabled = !loading && !geoBusy,
                                     selected = isManualSelected,
                                     onClick = {
                                         scope.launch {
@@ -390,7 +395,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("Особые маршруты", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                IconButton(onClick = { showCustomRouteDialog = true }, enabled = !loading) {
+                IconButton(onClick = { showCustomRouteDialog = true }, enabled = !loading && !geoBusy) {
                     Icon(Icons.Default.Add, "Добавить маршрут")
                 }
             }
@@ -457,7 +462,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                                     val newRoutes = routingConfig.customRoutes - route
                                     saveRouting(routingConfig.copy(customRoutes = newRoutes))
                                 },
-                                enabled = !loading,
+                                enabled = !loading && !geoBusy,
                                 modifier = Modifier.size(32.dp)
                             ) {
                                 Icon(Icons.Default.Close, "Удалить", Modifier.size(16.dp))
@@ -556,35 +561,8 @@ fun RoutingScreen(sshClient: SshClient?) {
 
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
 
-        // === GEOSITE UPDATE ===
-        var geoUpdating by remember { mutableStateOf(false) }
-        var confirmGeo by remember { mutableStateOf(false) }
-        if (confirmGeo) AlertDialog(
-            onDismissRequest = { confirmGeo = false },
-            title = { Text("Обновить геобазы?") },
-            text = { Text("XKeen может перезапустить ядро и ненадолго прервать VPN. Приложение также проверит копии баз Mihomo. Отдельные базы и MMDB сохранятся.") },
-            dismissButton = { TextButton(onClick = { confirmGeo = false }) { Text("Отмена") } },
-            confirmButton = { TextButton(onClick = {
-                confirmGeo = false
-                loading = true
-                geoUpdating = true
-                scope.launch {
-                    try {
-                        message = RouterCommands(sshClient).updateGeoFiles().second
-                    } catch (e: Exception) { message = e.message }
-                    finally { geoUpdating = false; loading = false }
-                }
-            }) { Text("Обновить") } }
-        )
-        OutlinedButton(
-            onClick = { confirmGeo = true },
-            modifier = Modifier.fillMaxWidth(),
-            enabled = !loading && !geoUpdating
-        ) {
-            if (geoUpdating) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-            else Icon(Icons.Default.SystemUpdate, null, Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Обновить geosite/geoip базы")
+        key(sshClient) {
+            GeoUpdateCard(sshClient, activeCore, loading) { geoBusy = it }
         }
 
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
@@ -592,7 +570,7 @@ fun RoutingScreen(sshClient: SshClient?) {
         // === ACTIONS ===
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
-                enabled = !loading,
+                enabled = !loading && !geoBusy,
                 onClick = {
                     scope.launch {
                         loading = true
@@ -611,7 +589,7 @@ fun RoutingScreen(sshClient: SshClient?) {
                 Text("Тест")
             }
             Button(
-                enabled = !loading,
+                enabled = !loading && !geoBusy,
                 onClick = {
                     scope.launch {
                         loading = true
@@ -661,12 +639,14 @@ fun RoutingScreen(sshClient: SshClient?) {
                     Text("Направление:", fontWeight = FontWeight.Medium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
+                            enabled = !loading && !geoBusy,
                             selected = selectedTarget == "proxy",
                             onClick = { selectedTarget = "proxy" },
                             label = { Text("Через VPN") },
                             leadingIcon = { Icon(Icons.Default.VpnKey, null, Modifier.size(16.dp)) }
                         )
                         FilterChip(
+                            enabled = !loading && !geoBusy,
                             selected = selectedTarget == "direct",
                             onClick = { selectedTarget = "direct" },
                             label = { Text("Напрямую") },

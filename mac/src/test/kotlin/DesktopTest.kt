@@ -35,6 +35,27 @@ class DesktopTest {
         Image.makeFromBitmap(bitmap).use { file.writeBytes(it.encodeToData()!!.bytes) }
     }
 
+    @Test fun geoUpdateRequiresConfirmationAndOpensLastLogWithoutWriting() {
+        val stub = object : com.xkeen.android.data.ssh.SshConnection {
+            override suspend fun exec(cmd: String, timeout: Int): com.xkeen.android.data.ssh.SshResult {
+                assertEquals(GeoUpdates.statusCommand(), cmd)
+                return com.xkeen.android.data.ssh.SshResult(
+                    "XK_GEO update done\nupdate stock log\nupdate Xray OK\nXK_END\n", "", 0)
+            }
+            override suspend fun readFile(path: String): String = error("unexpected read")
+            override suspend fun writeFileB64(path: String, content: String) = error("unexpected write")
+        }
+        ui.setContent {
+            com.xkeen.android.ui.routing.GeoUpdateCard(stub, com.xkeen.android.domain.model.ProxyCore.XRAY, false) {}
+        }
+        ui.onNodeWithText("Синхронизировать базы Mihomo").assertDoesNotExist()
+        ui.onNodeWithText("Обновить базы XKeen").assertIsEnabled().performClick()
+        ui.onNodeWithText("Отмена").performClick()
+        ui.onNodeWithText("Журнал XKeen").performClick()
+        ui.onNodeWithText("stock log", substring = true).assertExists()
+        ui.onNodeWithText("Закрыть").performClick()
+    }
+
     @Test fun keyReviewOnlyAcceptsVerifiedFingerprint() {
         val profile = RouterProfile(7,"Test","127.0.0.1","fixture","dummy",22)
         val pin = "SHA256:" + "x".repeat(43)
